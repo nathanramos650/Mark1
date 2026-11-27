@@ -21,6 +21,9 @@ _ALIASES = {
     "desktop": ("Desktop",),
     "area de trabalho": ("Desktop",),
     "documentos": ("Documents",),
+    "meus documentos": ("Documents",),
+    "area de trabalho": ("Desktop",),
+    "musicas": ("Music",),
     "documents": ("Documents",),
     "downloads": ("Downloads",),
     "baixados": ("Downloads",),
@@ -57,12 +60,90 @@ def _open_in_explorer(path: Path) -> bool:
             return False
 
 
+_KNOWN_FOLDER_IDS = {
+    "Desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+    "Documents": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+    "Downloads": "374DE290-123F-4565-9164-39C4925E467B",
+    "Pictures": "33E28130-4E1E-4676-835A-98395C3BC3BB",
+    "Music": "4BD8D571-6D19-48D3-BE97-422220080E43",
+    "Videos": "18989B1D-99B5-455B-841C-AB7C74E4DDFC",
+}
+_known_cache: dict[str, Path] = {}
+
+
+def _windows_known_folder(folder_name: str) -> Path | None:
+    """Pergunta ao Windows onde a pasta realmente está (OneDrive, outro disco, idioma...)."""
+    folder_id = _KNOWN_FOLDER_IDS.get(folder_name)
+    if os.name != "nt" or not folder_id:
+        return None
+    try:
+        import ctypes
+        import uuid
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        value = uuid.UUID(folder_id)
+        guid = _GUID()
+        guid.Data1, guid.Data2, guid.Data3 = value.time_low, value.time_mid, value.time_hi_version
+        guid.Data4[:] = value.bytes[8:]
+
+        shell32, ole32 = ctypes.windll.shell32, ctypes.windll.ole32  # type: ignore[attr-defined]
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_GUID), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p),
+        ]
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        pointer = ctypes.c_wchar_p()
+        result = shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(pointer))
+        try:
+            if result == 0 and pointer.value:
+                return Path(pointer.value)
+        finally:
+            ole32.CoTaskMemFree(ctypes.cast(pointer, ctypes.c_void_p))
+    except Exception:
+        logging.debug("SHGetKnownFolderPath falhou para %s", folder_name, exc_info=True)
+    return None
+
+
 def _known_folder(folder_name: str) -> Path:
-    home = Path.home()
-    for candidate in (home / folder_name, home / "OneDrive" / folder_name):
-        if candidate.exists():
-            return candidate
-    return home / folder_name
+    cached = _known_cache.get(folder_name)
+    if cached is not None:
+        return cached
+    path = _windows_known_folder(folder_name)
+    if path is None:
+        home = Path.home()
+        path = home / folder_name
+        for candidate in (home / folder_name, home / "OneDrive" / folder_name):
+            if candidate.exists():
+                path = candidate
+                break
+    _known_cache[folder_name] = path
+    return path
+
+
+def _is_absolute_like(raw: str) -> bool:
+    return bool(re.match(r"^[a-zA-Z]:[\\/]", raw)) or raw.startswith(("\\\\", "/", "~", "%"))
+
+
+def _resolve_relative(raw: str) -> Path:
+    """Resolve 'Downloads/música' -> <Downloads>/música (e não Documentos/Downloads/música).
+
+    O primeiro segmento é comparado com os apelidos de pastas especiais; se não
+    for um apelido, o caminho é relativo a Documentos.
+    """
+    parts = [p for p in re.split(r"[\\/]+", raw) if p]
+    if parts:
+        alias = _ALIASES.get(_normalize(parts[0]))
+        if alias:
+            return _known_folder(alias[0]).joinpath(*parts[1:])
+    return _known_folder("Documents").joinpath(*parts)
 
 
 def resolve_folder(folder: str | None) -> Path:
@@ -71,25 +152,27 @@ def resolve_folder(folder: str | None) -> Path:
         return _known_folder("Documents")
 
     key = _normalize(raw)
-    if key in ("home", "casa", "usuario", "usuário", "perfil"):
+    if key in ("home", "casa", "usuario", "perfil"):
         return Path.home()
     if key in _ALIASES:
         return _known_folder(_ALIASES[key][0])
 
-    path = Path(os.path.expandvars(raw)).expanduser()
-    if not path.is_absolute():
-        path = _known_folder("Documents") / path
-    return path
+    expanded = os.path.expandvars(raw)
+    path = Path(expanded).expanduser()
+    if path.is_absolute() or _is_absolute_like(expanded):
+        return path
+    return _resolve_relative(expanded)
 
 
 def resolve_file(path: str) -> Path:
     raw = (path or "").strip().strip('"')
     if not raw:
         raise ValueError("Informe o caminho do arquivo.")
-    p = Path(os.path.expandvars(raw)).expanduser()
-    if not p.is_absolute():
-        p = resolve_folder("") / p
-    return p
+    expanded = os.path.expandvars(raw)
+    p = Path(expanded).expanduser()
+    if p.is_absolute() or _is_absolute_like(expanded):
+        return p
+    return _resolve_relative(expanded)
 
 
 def _protected(path: Path) -> bool:
@@ -242,7 +325,7 @@ def create_document(
             path.write_text(text, encoding="utf-8")
     except ImportError:
         # python-docx ausente: salva como markdown
-        path = path.with_suffix(".md")
+        path = _unique_path(path.with_suffix(".md"))
         path.write_text(text, encoding="utf-8")
     except Exception as exc:
         return {
@@ -433,46 +516,72 @@ def list_files(folder: str = "documentos", pattern: str = "", limit: int = 60) -
     label="Buscar arquivos",
 )
 def search_files(query: str, folder: str = "") -> dict:
-    term = (query or "").strip().lower()
+    from collections import deque
+    import time as _time
+
+    term = _normalize(query)
     if not term:
         return {"ok": False, "message": "Informe o termo da busca.", "display": "Busca vazia"}
 
-    start = Path.home() if not (folder or "").strip() else resolve_folder(folder)
-    skip_dirs = {"appdata", "node_modules", ".git", "$recycle.bin", "windows", "program files", "program files (x86)"}
+    if (folder or "").strip():
+        roots = [resolve_folder(folder)]
+    else:
+        # Pastas onde o usuário realmente guarda coisas vêm primeiro.
+        roots = [_known_folder(n) for n in ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos")]
+        roots.append(Path.home())
+    seen_roots: set[str] = set()
+    roots = [r for r in roots if r.exists() and not (str(r) in seen_roots or seen_roots.add(str(r)))]
+
+    skip_dirs = {"appdata", "node_modules", ".git", "$recycle.bin", "windows", "program files", "program files (x86)", "__pycache__"}
     found: list[Path] = []
     scanned = 0
+    deadline = _time.monotonic() + 8.0
+    queue: deque[tuple[Path, int]] = deque((r, 0) for r in roots)
+    visited: set[str] = set()
+    exhausted = False
 
-    def walk(directory: Path, depth: int) -> None:
-        nonlocal scanned
-        if depth > 6 or len(found) >= 30 or scanned > 15000:
-            return
+    while queue and len(found) < 30:
+        if scanned > 60000 or _time.monotonic() > deadline:
+            exhausted = True
+            break
+        directory, depth = queue.popleft()
+        key = str(directory).lower()
+        if key in visited or depth > 8:
+            continue
+        visited.add(key)
         try:
-            children = list(os.scandir(directory))
-        except (PermissionError, OSError):
-            return
+            with os.scandir(directory) as it:
+                children = list(it)
+        except OSError:
+            continue
         for child in children:
             scanned += 1
-            if scanned > 15000 or len(found) >= 30:
-                return
             try:
                 is_dir = child.is_dir(follow_symlinks=False)
             except OSError:
                 continue
             if is_dir:
-                if child.name.lower() not in skip_dirs and not child.name.startswith("."):
-                    walk(Path(child.path), depth + 1)
-            elif term in child.name.lower():
+                if _normalize(child.name) not in skip_dirs and not child.name.startswith("."):
+                    queue.append((Path(child.path), depth + 1))
+            elif term in _normalize(child.name):
                 found.append(Path(child.path))
+                if len(found) >= 30:
+                    break
 
-    walk(start, 0)
-
+    where = roots[0] if len(roots) == 1 else "suas pastas principais"
     if not found:
+        note = " (busca interrompida pelo limite de tempo)" if exhausted else ""
         return {
             "ok": True,
-            "message": f"Nenhum arquivo encontrado com '{query}' em {start}.",
+            "message": f"Nenhum arquivo encontrado com '{query}' em {where}{note}.",
             "display": "Nada encontrado",
         }
-    lines = [f"{p} ({_human_size(p.stat().st_size) if p.exists() else '?'})" for p in found]
+    lines = []
+    for p in found:
+        try:
+            lines.append(f"{p} ({_human_size(p.stat().st_size)})")
+        except OSError:
+            lines.append(f"{p} (?)")
     return {
         "ok": True,
         "message": f"Encontrei {len(found)} arquivo(s):\n" + "\n".join(lines),
@@ -483,15 +592,21 @@ def search_files(query: str, folder: str = "") -> dict:
 
 @tool(
     "create_folder",
-    "Cria uma pasta no computador (inclusive subpastas). "
-    "Por padrão já abre a pasta criada no Explorador — use open_after=false apenas "
-    "se for criar várias pastas em sequência e quiser abrir só a última.",
+    "Cria uma pasta NOVA. Informe o NOME em path e, separadamente, ONDE criar em parent "
+    "('downloads', 'desktop', 'documentos', 'imagens', 'musicas', 'videos' ou um caminho completo). "
+    "Ex.: pedido 'cria a pasta música na Downloads' -> path='música', parent='downloads'. "
+    "Por padrão já abre a pasta criada no Explorador.",
     schema(
         {
             "path": {
                 "type": "string",
-                "description": "Caminho da pasta ou nome relativo a Documentos. "
-                "Ex: 'Downloads/música', 'desktop/Projetos', 'música'.",
+                "description": "Nome da nova pasta (pode ter subpastas: 'Projetos/2026'). "
+                "Sem parent, também aceita um caminho completo.",
+            },
+            "parent": {
+                "type": "string",
+                "description": "Onde criar: downloads, desktop, documentos, imagens, musicas, videos "
+                "ou caminho completo. Obrigatório quando o usuário disser em qual pasta quer criar.",
             },
             "open_after": {
                 "type": "boolean",
@@ -502,9 +617,17 @@ def search_files(query: str, folder: str = "") -> dict:
     ),
     label="Criar pasta",
 )
-def create_folder(path: str, open_after: bool = True) -> dict:
+def create_folder(path: str, open_after: bool = True, parent: str = "") -> dict:
     try:
-        target = resolve_folder(path)
+        if (parent or "").strip():
+            # O nome NÃO passa pelos apelidos: uma pasta chamada "música" criada dentro de
+            # Downloads é Downloads\música, e não a pasta Música do Windows.
+            names = [_safe_name(part) for part in re.split(r"[\\/]+", path or "") if part.strip()]
+            if not names:
+                return {"ok": False, "message": "Informe o nome da pasta.", "display": "Nome vazio"}
+            target = resolve_folder(parent).joinpath(*names)
+        else:
+            target = resolve_folder(path)
         _ensure_writable(target)
         created = not target.exists()
         target.mkdir(parents=True, exist_ok=True)
@@ -515,10 +638,11 @@ def create_folder(path: str, open_after: bool = True) -> dict:
     extra = " A pasta foi aberta no Explorador." if opened else ""
     return {
         "ok": True,
-        "message": f"Pasta {'criada' if created else 'já existia'}: {target}.{extra}",
+        "message": f"Pasta {'criada' if created else 'já existia'} em: {target}.{extra}",
         "path": str(target),
         "opened": opened,
-        "display": f"Pasta pronta: {target.name}" + (" (aberta)" if opened else ""),
+        # O caminho completo aparece no chip da ferramenta: o usuário confere onde foi parar.
+        "display": f"{'Criada' if created else 'Já existia'}: {target}" + (" (aberta)" if opened else ""),
     }
 
 
@@ -580,6 +704,7 @@ def move_file(source: str, destination: str) -> dict:
         dst = resolve_file(destination)
         if not src.exists():
             return {"ok": False, "message": f"Origem não encontrada: {src}", "display": "Origem não encontrada"}
+        _ensure_writable(src)
         _ensure_writable(dst)
         if dst.is_dir() or destination.rstrip().endswith(("\\", "/")):
             dst = dst / src.name
@@ -621,14 +746,14 @@ def delete_file(path: str) -> dict:
             send2trash(str(target))
             how = "Lixeira"
         except Exception as exc:
-            # A Lixeira falhou: o fallback é irreversível, então registra o
-            # motivo e deixa o aviso explícito na mensagem devolvida ao modelo.
+            # Antes havia um fallback com rmtree/unlink (exclusão PERMANENTE).
+            # Agora, se a Lixeira falhar, nada é apagado.
             logging.warning("Lixeira falhou ao excluir %s: %s", target, type(exc).__name__)
-            if target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
-            how = "excluído permanentemente (a Lixeira não estava disponível)"
+            return {
+                "ok": False,
+                "message": f"Não consegui enviar para a Lixeira ({type(exc).__name__}). Nada foi apagado.",
+                "display": "Falha ao excluir",
+            }
     except Exception as exc:
         return {"ok": False, "message": f"Erro ao excluir: {exc}", "display": "Falha ao excluir"}
     return {"ok": True, "message": f"{target.name} foi para a {how}.", "display": f"Excluído: {target.name}"}

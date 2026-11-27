@@ -14,10 +14,12 @@ from typing import Any
 
 import flet as ft
 
+from .. import updater
 from ..config import Config
 from ..core.agent import Agent
 from ..core.llm import LLMError
 from ..core.sessions import load_sessions, new_session, save_sessions, title_from
+from ..version import VERSION
 from ..voice import listen, speak, stt_available
 from . import theme
 from .nucleo_holografico import HologramRenderer
@@ -134,6 +136,20 @@ class JarvisApp:
 
         self.page.run_task(self._pump)
         self.page.run_task(self._pump_hologram)
+        self.page.run_task(self._check_updates_startup)
+
+    async def _check_updates_startup(self) -> None:
+        """Avisa se houver versão nova (repositório privado usa token)."""
+        config = self.config
+        if not config.update_enabled or not config.update_check_on_start or not config.github_token:
+            return
+        try:
+            info = await asyncio.to_thread(updater.check, config.github_repo, config.github_token)
+            config.last_update_check = datetime.now().isoformat(timespec="seconds")
+            if updater.is_newer(info.version, VERSION):
+                self.toast(f"Versão {info.version} disponível! Abra Configurações para atualizar.")
+        except Exception:
+            pass
 
     async def _pump_hologram(self) -> None:
         """Entrega os quadros do núcleo para as imagens do Flet."""

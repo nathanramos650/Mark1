@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
+from pathlib import Path
 from typing import Callable
 
 import flet as ft
 
+from .. import updater
 from ..config import PROVIDERS, PROVIDERS_BY_ID, Config, app_data_dir
 from ..core.llm import list_models, test_connection
+from ..version import VERSION
 from ..voice import stt_available, tts_available, voice_ready
 from . import theme
 from .style import card, dropdown, field, section_title
@@ -177,6 +181,54 @@ class SettingsView:
                 padding=ft.padding.symmetric(horizontal=18, vertical=12),
             ),
         )
+
+        # ---------------- atualizações (GitHub) ----------------
+        self.update_repo_field = field(
+            label="Repositório GitHub (usuario/projeto)",
+            value=self.config.github_repo or "nathanramos650/Mark1",
+            width=380,
+        )
+        self.update_token_field = field(
+            label="Token GitHub (repositório privado)",
+            hint_text="token de acesso fino com permissão de leitura",
+            value=self.config.github_token or "",
+            password=True,
+            can_reveal_password=True,
+            width=380,
+        )
+        self.update_switch = ft.Switch(
+            value=bool(self.config.update_enabled),
+            active_color=theme.ACCENT,
+        )
+        self.update_start_switch = ft.Switch(
+            value=bool(self.config.update_check_on_start),
+            active_color=theme.ACCENT,
+        )
+        self.update_status = ft.Text("", size=11.5, color=theme.MUTED, selectable=True)
+        self.check_update_btn = ft.FilledButton(
+            "Verificar agora",
+            icon=ft.Icons.UPDATE_ROUNDED,
+            on_click=lambda e: self.page.run_task(self._check_update),
+            style=ft.ButtonStyle(
+                bgcolor=theme.SURFACE_2,
+                color=theme.TEXT,
+                shape=ft.RoundedRectangleBorder(radius=10),
+                padding=ft.padding.symmetric(horizontal=18, vertical=12),
+            ),
+        )
+        self.install_update_btn = ft.FilledButton(
+            "Baixar e instalar",
+            icon=ft.Icons.DOWNLOAD_ROUNDED,
+            visible=False,
+            on_click=lambda e: self.page.run_task(self._install_update),
+            style=ft.ButtonStyle(
+                bgcolor=theme.ACCENT,
+                color="#FFFFFF",
+                shape=ft.RoundedRectangleBorder(radius=10),
+                padding=ft.padding.symmetric(horizontal=18, vertical=12),
+            ),
+        )
+        self._update_info: updater.UpdateInfo | None = None
 
         # ---------------- layout ----------------
         header = ft.Row(
@@ -351,6 +403,58 @@ class SettingsView:
             )
         )
 
+        update_card = card(
+            ft.Column(
+                [
+                    section_title(
+                        "Atualizações (GitHub)",
+                        "A cada push, o GitHub gera uma release com o exe e o APK. "
+                        "Em repositório privado, informe um token de leitura.",
+                    ),
+                    ft.Divider(height=1, color=theme.BORDER_SOFT),
+                    self.update_repo_field,
+                    self.update_token_field,
+                    ft.Row(
+                        [
+                            ft.Column(
+                                [ft.Text("Verificar ao abrir", size=12.5, color=theme.TEXT_SOFT)],
+                                expand=True,
+                                spacing=1,
+                                tight=True,
+                            ),
+                            self.update_start_switch,
+                        ],
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Row(
+                        [
+                            ft.Column(
+                                [ft.Text("Atualizações ativadas", size=12.5, color=theme.TEXT_SOFT)],
+                                expand=True,
+                                spacing=1,
+                                tight=True,
+                            ),
+                            self.update_switch,
+                        ],
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Row(
+                        [self.check_update_btn, self.install_update_btn],
+                        spacing=10,
+                        wrap=True,
+                    ),
+                    self.update_status,
+                    ft.Text(
+                        f"Versão instalada: {VERSION}. O token fica salvo apenas neste computador "
+                        "e nunca é enviado ao modelo.",
+                        size=11,
+                        color=theme.MUTED,
+                    ),
+                ],
+                spacing=12,
+            )
+        )
+
         about_card = card(
             ft.Column(
                 [
@@ -383,7 +487,7 @@ class SettingsView:
                 [
                     header,
                     ft.Column(
-                        [provider_card, prefs_card, about_card],
+                        [provider_card, prefs_card, update_card, about_card],
                         spacing=16,
                         width=420,
                         scroll=ft.ScrollMode.AUTO,
@@ -416,6 +520,10 @@ class SettingsView:
         self.confirm_switch.value = bool(self.config.confirm_actions)
         self.speak_switch.value = bool(self.config.speak_replies)
         self.speak_switch.disabled = not voice_ready(self.config)
+        self.update_repo_field.value = self.config.github_repo or "nathanramos650/Mark1"
+        self.update_token_field.value = self.config.github_token or ""
+        self.update_switch.value = bool(self.config.update_enabled)
+        self.update_start_switch.value = bool(self.config.update_check_on_start)
 
     # ------------------------------------------------------------------
     def _load_values(self) -> None:
@@ -602,6 +710,10 @@ class SettingsView:
         self.config.fish_audio_model = (self.fish_model_field.value or "").strip() or "s2.1-pro-free"
         self.config.confirm_actions = bool(self.confirm_switch.value)
         self.config.speak_replies = bool(self.speak_switch.value)
+        self.config.github_repo = (self.update_repo_field.value or "").strip() or "nathanramos650/Mark1"
+        self.config.github_token = (self.update_token_field.value or "").strip()
+        self.config.update_enabled = bool(self.update_switch.value)
+        self.config.update_check_on_start = bool(self.update_start_switch.value)
         self.config.save()
 
         message = f"Preferências salvas ✓  {self.config.user_name}" if self.config.user_name else "Preferências salvas ✓"
@@ -617,6 +729,81 @@ class SettingsView:
             self.toast("Preferências salvas.")
         if callback and self.on_preferences_saved:
             self.on_preferences_saved()
+
+    async def _check_update(self, e: ft.ControlEvent | None = None) -> None:
+        """Consulta a última release do GitHub (inclusive em repositório privado)."""
+        self._save_preferences(notify=False, callback=False)
+        self.check_update_btn.disabled = True
+        self.install_update_btn.visible = False
+        self.update_status.value = "Consultando o GitHub..."
+        self.update_status.color = theme.MUTED
+        self._safe_update()
+        try:
+            info = await asyncio.to_thread(updater.check, self.config.github_repo, self.config.github_token)
+            self._update_info = info
+            newer = updater.is_newer(info.version, VERSION)
+            if newer:
+                self.update_status.value = (
+                    f"Versão {info.version} disponível (instalada: {VERSION}). "
+                    + (info.notes[:180] if info.notes else "")
+                )
+                self.update_status.color = theme.GREEN
+                self.install_update_btn.visible = bool(self.config.update_enabled)
+            else:
+                self.update_status.value = f"Você já está na versão mais recente ({VERSION})."
+                self.update_status.color = theme.MUTED
+        except updater.UpdateError as exc:
+            self._update_info = None
+            self.update_status.value = str(exc)
+            self.update_status.color = theme.RED
+        except Exception as exc:
+            self._update_info = None
+            self.update_status.value = f"Falha ao verificar: {type(exc).__name__}"
+            self.update_status.color = theme.RED
+        finally:
+            self.check_update_btn.disabled = False
+            self._safe_update()
+
+    async def _install_update(self, e: ft.ControlEvent | None = None) -> None:
+        info = self._update_info
+        if info is None:
+            await self._check_update()
+            info = self._update_info
+        if info is None or not updater.is_newer(info.version, VERSION):
+            return
+        self.install_update_btn.disabled = True
+        self.update_status.value = "Baixando a nova versão..."
+        self._safe_update()
+        try:
+            target = app_data_dir() / "updates" / "Jarvis.exe"
+            await asyncio.to_thread(updater.download, info, "Jarvis.exe", self.config.github_token, target)
+            executable = Path(sys.executable).resolve()
+            if executable.name.lower() != "jarvis.exe":
+                self.update_status.value = f"Versão {info.version} baixada. Rode o Jarvis.exe para aplicar."
+                self.update_status.color = theme.GREEN
+                return
+            script = app_data_dir() / "aplicar_atualizacao.bat"
+            script.write_text(
+                "@echo off\nchcp 65001 >nul\ntimeout /t 2 /nobreak >nul\n"
+                f'taskkill /IM "{executable.name}" /F >nul 2>&1\n'
+                f'move /Y "{target}" "{executable}"\n'
+                f'start "" "{executable}"\n',
+                encoding="utf-8",
+            )
+            os.startfile(str(script))  # type: ignore[attr-defined]
+            self.toast("A atualização será aplicada ao reiniciar o Jarvis.")
+        except Exception as exc:
+            self.update_status.value = f"Não consegui instalar: {type(exc).__name__}: {exc}"
+            self.update_status.color = theme.RED
+        finally:
+            self.install_update_btn.disabled = False
+            self._safe_update()
+
+    def _safe_update(self) -> None:
+        try:
+            self.page.update()
+        except Exception:
+            pass
 
     def _save(self, e: ft.ControlEvent | None = None) -> None:
         provider = self._collect_provider()

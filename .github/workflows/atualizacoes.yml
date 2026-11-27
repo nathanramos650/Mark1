@@ -1,0 +1,113 @@
+name: Build e publicar atualizações
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Instalar dependências
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Gerar Jarvis.exe
+        run: flet pack main.py --name Jarvis --icon jarvis.ico -y
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis
+          path: dist/Jarvis.exe
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Instalar plataforma Android
+        run: sdkmanager "platforms;android-35" "build-tools;34.0.0"
+      - name: Instalar dependências
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Preparar projeto mobile (sem pacotes de desktop)
+        run: |
+          mkdir -p build/mobile_app/jarvis build/mobile_app/jarvis_mobile build/mobile_app/assets
+          cp jarvis_logo.png build/mobile_app/assets/icon.png
+          cp jarvis_logo.png build/mobile_app/assets/icon_android.png
+          cp mobile_main.py build/mobile_app/
+          cp -r jarvis/. build/mobile_app/jarvis/
+          cp -r jarvis_mobile/. build/mobile_app/jarvis_mobile/
+          find build/mobile_app -type d -name __pycache__ -exec rm -rf {} + || true
+          printf 'flet==0.28.3\nrequests>=2.31.0\n' > build/mobile_app/requirements.txt
+      - name: Gerar APK
+        run: |
+          flet build apk build/mobile_app \
+            --module-name mobile_main \
+            --project JarvisMobile \
+            --product Jarvis \
+            --org com.jarvis \
+            --bundle-id com.jarvis.app \
+            --build-version 1.0.0 \
+            --permissions camera microphone location photo_library
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JarvisMobile
+          path: build/mobile_app/build/apk/*.apk
+          if-no-files-found: error
+
+  release:
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Preparar update.json com SHA256
+        id: prep
+        run: |
+          VERSION=$(python3 -c "import re,pathlib; print(re.search(r'__version__\s*=\s*[\"\']([^\"\']+)[\"\']', pathlib.Path('jarvis/version.py').read_text()).group(1))")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          cp "$(find artifacts -name 'Jarvis.exe' | head -1)" Jarvis.exe
+          cp "$(find artifacts -name '*.apk' | head -1)" JarvisMobile.apk
+          SHA_EXE=$(sha256sum Jarvis.exe | cut -d' ' -f1)
+          SHA_APK=$(sha256sum JarvisMobile.apk | cut -d' ' -f1)
+          python3 - "$VERSION" "$SHA_EXE" "$SHA_APK" <<'PY'
+          import json, sys
+          version, exe, apk = sys.argv[1:4]
+          data = {
+              "version": version,
+              "notes": "Atualização automática gerada por push no GitHub.",
+              "sha256": {"Jarvis.exe": exe, "JarvisMobile.apk": apk},
+          }
+          with open("update.json", "w", encoding="utf-8") as handle:
+              json.dump(data, handle, ensure_ascii=False, indent=2)
+          PY
+      - name: Publicar/atualizar release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.prep.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Jarvis.exe JarvisMobile.apk update.json --clobber
+          else
+            gh release create "$TAG" Jarvis.exe JarvisMobile.apk update.json \
+              --title "Jarvis $TAG" --notes "Atualização automática gerada por push"
+          fi

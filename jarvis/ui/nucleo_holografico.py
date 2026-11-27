@@ -685,6 +685,7 @@ class HologramRenderer:
         self._thread: threading.Thread | None = None
         self._pending_state: str | None = None
         self._pending_feed = 0.0
+        self._lock = threading.Lock()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -697,10 +698,12 @@ class HologramRenderer:
         self._stop.set()
 
     def set_state(self, state: str) -> None:
-        self._pending_state = state
+        with self._lock:
+            self._pending_state = state
 
     def feed(self, amplitude: float) -> None:
-        self._pending_feed = max(self._pending_feed, float(amplitude))
+        with self._lock:
+            self._pending_feed = max(self._pending_feed, float(amplitude))
 
     @property
     def frame(self) -> bytes:
@@ -727,16 +730,23 @@ class HologramRenderer:
             orb.set_state(self._pending_state)
 
         interval = 1.0 / self.fps
+        last_tick = time.monotonic()
         try:
             while not self._stop.is_set():
                 started = time.monotonic()
-                if self._pending_state:
-                    orb.set_state(self._pending_state)
-                    self._pending_state = None
-                if self._pending_feed:
-                    orb.feed(self._pending_feed)
-                    self._pending_feed = 0.0
-                orb.update(interval)
+                # Lê e zera sob lock: antes, um set_state() feito pela interface entre a
+                # leitura e o "= None" era perdido e o núcleo ficava no estado errado.
+                with self._lock:
+                    state, self._pending_state = self._pending_state, None
+                    feed, self._pending_feed = self._pending_feed, 0.0
+                if state:
+                    orb.set_state(state)
+                if feed:
+                    orb.feed(feed)
+                # dt real: se o frame demorar, a animação não fica em câmera lenta.
+                dt = min(max(started - last_tick, 0.001), 0.1)
+                last_tick = started
+                orb.update(dt)
                 orb.draw(screen)
 
                 # Converte o fundo preto em transparência: o brilho vira alpha.

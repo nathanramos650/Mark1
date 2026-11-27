@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
+import re
 import threading
 import time
 from pathlib import Path
@@ -18,8 +20,19 @@ from typing import Optional
 
 from .config import Config, app_data_dir
 
-_tts_engine = None
+_tts_queue: "queue.Queue[tuple[str, str] | None] | None" = None
 _lock = threading.Lock()
+
+
+def plain_text(text: str) -> str:
+    """Tira markdown/links/emoji de formatação para a voz não ler 'asterisco asterisco'."""
+    text = re.sub(r"```.*?```", " ", text or "", flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"https?://\S+", " link ", text)
+    text = re.sub(r"[*_#>~|]+", " ", text)
+    text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def tts_available() -> bool:
@@ -62,8 +75,15 @@ def _play_audio(path: Path) -> None:
         pygame.mixer.music.play()
         while pygame.mixer.music.get_busy():
             time.sleep(0.1)
+        pygame.mixer.music.unload()
     except Exception:
         logging.warning("Não foi possível reproduzir o áudio TTS.", exc_info=True)
+    finally:
+        # Antes os .mp3 se acumulavam para sempre em %APPDATA%\\Jarvis\\voz.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def speak_fish(text: str, config: Config) -> bool:
@@ -114,6 +134,7 @@ def speak_fish(text: str, config: Config) -> bool:
 
 def speak(text: str, language: str = "pt-BR", config: Config | None = None) -> bool:
     """Fala o texto em um thread separado. Retorna False se nenhuma voz estiver disponível."""
+    text = plain_text(text)
     if not text:
         return False
 
@@ -141,30 +162,45 @@ def voice_ready(config: Config | None = None) -> bool:
     return tts_available()
 
 
-def _speak_windows(text: str, language: str = "pt-BR") -> bool:
-    """Voz local do Windows via pyttsx3."""
+def _tts_worker(jobs: "queue.Queue[tuple[str, str] | None]") -> None:
+    """Thread única que cria e usa o engine do pyttsx3.
 
-    def worker() -> None:
-        global _tts_engine
+    O SAPI5 (COM) não aceita ser usado por threads diferentes: com uma thread nova por
+    fala, a segunda fala costumava ficar muda ou travar o runAndWait().
+    """
+    engine = None
+    while True:
+        job = jobs.get()
+        if job is None:
+            return
+        text, language = job
         try:
             import pyttsx3
 
-            with _lock:
-                if _tts_engine is None:
-                    _tts_engine = pyttsx3.init()
-                    _tts_engine.setProperty("rate", 180)
-                    for voice in _tts_engine.getProperty("voices"):
-                        if language.split("-")[0] in str(getattr(voice, "id", "")) or "portugu" in str(
-                            getattr(voice, "name", "")
-                        ).lower():
-                            _tts_engine.setProperty("voice", voice.id)
-                            break
-                _tts_engine.say(text)
-                _tts_engine.runAndWait()
+            if engine is None:
+                engine = pyttsx3.init()
+                engine.setProperty("rate", 180)
+                for voice in engine.getProperty("voices"):
+                    if language.split("-")[0] in str(getattr(voice, "id", "")) or "portugu" in str(
+                        getattr(voice, "name", "")
+                    ).lower():
+                        engine.setProperty("voice", voice.id)
+                        break
+            engine.say(text)
+            engine.runAndWait()
         except Exception:
-            pass
+            logging.warning("pyttsx3 falhou; o engine será recriado na próxima fala.", exc_info=True)
+            engine = None
 
-    threading.Thread(target=worker, daemon=True).start()
+
+def _speak_windows(text: str, language: str = "pt-BR") -> bool:
+    """Voz local do Windows via pyttsx3 (fila + thread dedicada)."""
+    global _tts_queue
+    with _lock:
+        if _tts_queue is None:
+            _tts_queue = queue.Queue()
+            threading.Thread(target=_tts_worker, args=(_tts_queue,), daemon=True, name="JarvisTTS").start()
+        _tts_queue.put((text, language))
     return True
 
 

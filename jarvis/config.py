@@ -168,7 +168,12 @@ PROVIDERS_BY_ID = {p["id"]: p for p in PROVIDERS}
 def app_data_dir() -> Path:
     base = os.getenv("APPDATA") or str(Path.home())
     d = Path(base) / APP_NAME
-    d.mkdir(parents=True, exist_ok=True)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        import tempfile
+        d = Path(tempfile.gettempdir()) / APP_NAME
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
@@ -200,6 +205,13 @@ class Config:
     fish_audio_reference_id: str = ""
     fish_audio_model: str = "s2.1-pro-free"
     first_run_done: bool = False
+
+    # -- atualizações via GitHub (repositório privado exige token) ----------
+    github_repo: str = "nathanramos650/Mark1"
+    github_token: str = ""
+    update_enabled: bool = True
+    update_check_on_start: bool = True
+    last_update_check: str = ""
 
     # -- persistência -------------------------------------------------------
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
@@ -243,6 +255,11 @@ class Config:
             "fish_audio_reference_id": self.fish_audio_reference_id,
             "fish_audio_model": self.fish_audio_model,
             "first_run_done": self.first_run_done,
+            "github_repo": self.github_repo,
+            "github_token": self.github_token,
+            "update_enabled": self.update_enabled,
+            "update_check_on_start": self.update_check_on_start,
+            "last_update_check": self.last_update_check,
         }
         path = config_path()
         payload = json.dumps(data, ensure_ascii=False, indent=2)

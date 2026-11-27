@@ -26,7 +26,31 @@ def memory_text(limit: int = 2500) -> str:
     raw = _read_raw().strip()
     if not raw:
         return ""
-    return raw[-limit:]
+    facts = [line for line in raw.splitlines() if line.strip() and not line.startswith("#")]
+    if sum(len(line) + 1 for line in facts) <= limit:
+        return "\n".join(facts)
+    # Estourou o limite: antes cortava o texto no meio de uma linha e perdia SEMPRE os
+    # fatos mais antigos (nome, preferências). Agora mantém linhas inteiras: os primeiros
+    # fatos (base) + os mais recentes, e avisa que há mais.
+    head_budget, tail_budget = limit // 3, limit - limit // 3 - 60
+    head: list[str] = []
+    used = 0
+    for line in facts:
+        if used + len(line) + 1 > head_budget:
+            break
+        head.append(line)
+        used += len(line) + 1
+    tail: list[str] = []
+    used = 0
+    for line in reversed(facts[len(head):]):
+        if used + len(line) + 1 > tail_budget:
+            break
+        tail.append(line)
+        used += len(line) + 1
+    tail.reverse()
+    omitted = len(facts) - len(head) - len(tail)
+    middle = [f"(... {omitted} fato(s) omitidos; use recall_memory para ver tudo)"] if omitted > 0 else []
+    return "\n".join(head + middle + tail)
 
 
 @tool(
@@ -103,10 +127,17 @@ def forget_memory(query: str) -> dict:
     term = (query or "").strip().lower()
     if not term:
         return {"ok": False, "message": "Informe o que devo esquecer.", "display": "Nada informado"}
+    if len(term) < 4:
+        # "a" ou "de" apagariam quase toda a memória.
+        return {
+            "ok": False,
+            "message": "Termo muito curto para esquecer com segurança. Use um trecho mais específico do fato.",
+            "display": "Termo muito curto",
+        }
 
     raw = _read_raw()
     lines = raw.splitlines(keepends=True)
-    kept = [line for line in lines if term not in line.lower()]
+    kept = [line for line in lines if line.startswith("#") or term not in line.lower()]
     removed = len(lines) - len(kept)
     if removed == 0:
         return {"ok": False, "message": "Não encontrei nada com esse texto na memória.", "display": "Nada encontrado"}
