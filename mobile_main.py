@@ -37,6 +37,10 @@ os.environ["APPDATA"] = str(_mobile_data_dir())
 
 import flet as ft  # noqa: E402
 
+from jarvis_mobile import defaults_apply  # noqa: E402
+
+defaults_apply.apply()  # chave Fish Audio e outros padrões injetados no build
+
 from jarvis_mobile.app import main  # noqa: E402
 
 __all__ = ["main"]

@@ -783,10 +783,22 @@ class SettingsView:
                 self.update_status.color = theme.GREEN
                 return
             script = app_data_dir() / "aplicar_atualizacao.bat"
+            # O .exe pode demorar a ser liberado pelo Windows depois do taskkill; o script
+            # antigo tentava mover uma vez só e, se falhasse, reabria a versão ANTIGA em silêncio.
             script.write_text(
-                "@echo off\nchcp 65001 >nul\ntimeout /t 2 /nobreak >nul\n"
+                "@echo off\nchcp 65001 >nul\nset tries=0\n"
+                "timeout /t 2 /nobreak >nul\n"
                 f'taskkill /IM "{executable.name}" /F >nul 2>&1\n'
-                f'move /Y "{target}" "{executable}"\n'
+                ":retry\n"
+                f'move /Y "{target}" "{executable}" >nul 2>&1\n'
+                "if not errorlevel 1 goto done\n"
+                "set /a tries+=1\n"
+                "if %tries% geq 20 goto fail\n"
+                "timeout /t 1 /nobreak >nul\n"
+                "goto retry\n"
+                ":fail\n"
+                f'echo Nao foi possivel aplicar a atualizacao. Arquivo novo em: {target} > "%~dp0atualizacao_falhou.txt"\n'
+                ":done\n"
                 f'start "" "{executable}"\n',
                 encoding="utf-8",
             )

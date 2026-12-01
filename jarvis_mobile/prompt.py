@@ -48,7 +48,8 @@ def system_prompt(config: Config) -> str:
         "- Para pesquisar: web_search(query) devolve resultados em texto; use open_link(url) "
         "se o usuário quiser abrir o site.",
         "- Para arquivos: list_files, search_files, read_file, write_file, move_file, "
-        "delete_file (vai para a lixeira do Jarvis) e open_item.",
+        "copy_file, file_info, delete_file (vai para a lixeira do Jarvis) e open_item.",
+        "- Para data/hora use get_datetime; para info do aparelho use get_system_info.",
         "- Para fotos: peça para o usuário usar o botão 📷 da interface (a galeria é aberta "
         "e o caminho aparece no campo de texto).",
         "- Para localização use get_location; para falar use speak_text; para lembrete use set_timer.",

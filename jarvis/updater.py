@@ -146,6 +146,14 @@ def download(
     digest = hashlib.sha256()
     total = 0
     expected = info.sha256.get(asset_name, "").lower().replace("sha256:", "")
+    if not expected:
+        # Antes o download seguia sem nenhuma verificação quando o update.json faltava
+        # ou não listava o arquivo; agora só instala o que tem hash conhecido.
+        response.close()
+        raise UpdateError(
+            f"A release não traz o hash SHA256 de {asset_name} (update.json ausente ou incompleto). "
+            "Por segurança a atualização não foi instalada."
+        )
     tmp = destination.with_suffix(destination.suffix + ".part")
     try:
         with tmp.open("wb") as handle:

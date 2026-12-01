@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 for _path in (ROOT, Path(__file__).resolve().parent):
@@ -110,6 +112,24 @@ class TestMobileTools(MobileDataCase):
         self.assertTrue(result.ok)
         self.assertIn("com.whatsapp", urls[0])
 
+    def test_copy_file_and_file_info(self) -> None:
+        source = self.base / "Download" / "orig.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("conteudo", encoding="utf-8")
+        copied = execute(
+            "copy_file",
+            {"source": str(source), "destination": str(self.base / "Documents")},
+        )
+        self.assertTrue(copied.ok, copied.content)
+        self.assertTrue((self.base / "Documents" / "orig.txt").exists())
+        info = execute("file_info", {"path": str(self.base / "Documents" / "orig.txt")})
+        self.assertTrue(info.ok, info.content)
+        self.assertIn("orig.txt", info.content)
+
+    def test_datetime_and_system_info(self) -> None:
+        self.assertTrue(execute("get_datetime", {}).ok)
+        self.assertTrue(execute("get_system_info", {}).ok)
+
     def test_prompt_is_mobile_and_includes_memory(self) -> None:
         from jarvis_mobile.prompt import system_prompt
         execute("remember", {"fact": "O usuário gosta de café"})
@@ -117,6 +137,102 @@ class TestMobileTools(MobileDataCase):
         self.assertIn("Android", prompt)
         self.assertIn("café", prompt)
         self.assertIn("Jarvis", prompt)
+
+
+class TestMobileUI(MobileDataCase):
+    def test_update_uses_current_flet_api(self) -> None:
+        from jarvis_mobile.app import JarvisApp
+
+        calls: list[tuple] = []
+
+        class FakePage:
+            def update(self, *controls):
+                calls.append(controls)
+
+        app = JarvisApp.__new__(JarvisApp)
+        app.page = FakePage()
+        asyncio.run(app._update())
+        self.assertEqual(len(calls), 1)
+
+    def test_private_root_is_writable_appdata(self) -> None:
+        self.assertEqual(paths.private_root(), self.base / "dados" / "Jarvis")
+
+    def test_fish_key_from_build_is_applied(self) -> None:
+        import jarvis_mobile.defaults as defaults
+        from jarvis_mobile import defaults_apply
+
+        with patch.object(defaults, "FISH_AUDIO_API_KEY", "sk-fish-do-build"):
+            defaults_apply.apply()
+        self.assertEqual(Config.load().fish_audio_api_key, "sk-fish-do-build")
+        self.assertEqual(Config.load().tts_engine, "fish")
+
+    def test_model_is_a_dropdown_and_fetch_fills_it(self) -> None:
+        import flet as ft
+        from jarvis_mobile.app import JarvisApp
+
+        app = JarvisApp(MagicMock())
+        self.assertIsInstance(app.model_dropdown, ft.Dropdown)
+        self.assertIsNotNone(app.fetch_models_btn)
+
+        async def no_save(event=None):
+            return None
+
+        with patch.object(app, "save_settings", no_save), patch(
+            "jarvis_mobile.app.list_models", return_value=["modelo-a", "modelo-b"]
+        ):
+            asyncio.run(app.fetch_models())
+        names = [option.key for option in app.model_dropdown.options]
+        self.assertIn("modelo-a", names)
+        self.assertIn("modelo-b", names)
+        self.assertEqual(app.model_dropdown.value, "modelo-a")
+
+    def test_build_without_running_loop_like_android(self) -> None:
+        """No Android, main(page) roda fora do event loop."""
+        from jarvis_mobile.app import JarvisApp
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        try:
+            class FakePage:
+                overlay = []
+                width = 400
+
+                def update(self, *controls):
+                    pass
+
+                def add(self, *controls):
+                    pass
+
+                def run_task(self, handler, *args, **kwargs):
+                    return asyncio.run_coroutine_threadsafe(handler(*args, **kwargs), loop)
+
+            app = JarvisApp(FakePage())
+            app.build()  # não pode levantar "no running event loop"
+            self.assertTrue(app.nucleo._running)
+            app.nucleo.stop()
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_nucleo_changes_state_and_has_particles(self) -> None:
+        from jarvis_mobile.nucleo import NucleoVisual
+
+        nucleo = NucleoVisual(MagicMock(), size=120, fps=12)
+        nucleo.set_state("processing")
+        self.assertEqual(nucleo.state, "processing")
+        self.assertGreaterEqual(len(nucleo.dots), 6)
+        self.assertIsNotNone(nucleo.root)
+
+
+class TestRateLimitMessage(unittest.TestCase):
+    def test_429_is_friendly(self) -> None:
+        from jarvis_mobile.app import _friendly_error
+
+        text = _friendly_error("HTTP 429: Provider returned error")
+        self.assertIn("limite", text.lower())
+        self.assertNotIn("Provider returned error", text)
 
 
 class TestWakeWord(unittest.TestCase):

@@ -186,8 +186,52 @@ def _protected(path: Path) -> bool:
         root = os.getenv(env)
         if root:
             sensitive.append(root.lower())
+    # Pastas de inicialização: um arquivo escrito aqui roda sozinho a cada login.
+    # Era possível um site (prompt injection) mandar o Jarvis baixar/gravar um script ali.
+    appdata = os.getenv("APPDATA")
+    if appdata:
+        sensitive.append(str(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup").lower())
+    programdata = os.getenv("ProgramData")
+    if programdata:
+        sensitive.append(str(Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup").lower())
     text = str(resolved).lower()
     return any(text == root or text.startswith(root + os.sep) for root in sensitive)
+
+
+# Extensões que EXECUTAM código quando abertas. O open_item não roda sem aprovação.
+EXECUTABLE_EXTENSIONS = {
+    ".exe", ".com", ".scr", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse",
+    ".wsf", ".wsh", ".msi", ".msp", ".hta", ".lnk", ".reg", ".jar", ".cpl", ".dll", ".apk",
+}
+
+
+def is_executable_file(path: Path) -> bool:
+    return path.suffix.lower() in EXECUTABLE_EXTENSIONS
+
+
+def is_secret_path(path: Path) -> bool:
+    """Arquivos que guardam chaves/tokens e nunca devem ir para dentro de uma conversa."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path.absolute()
+    try:
+        from ..config import app_data_dir
+
+        data_dir = app_data_dir().resolve()
+        if resolved == data_dir / "config.json" or resolved.parent == data_dir and resolved.name.startswith(".config-"):
+            return True
+    except Exception:
+        pass
+    parts = {part.lower() for part in resolved.parts}
+    return bool(parts & {".ssh", ".aws", ".gnupg"})
+
+
+def _ensure_readable(path: Path) -> None:
+    if is_secret_path(path):
+        raise PermissionError(
+            "Por segurança o Jarvis não lê arquivos de chaves/credenciais (config do Jarvis, .ssh, .aws)."
+        )
 
 
 def _ensure_writable(path: Path) -> None:
@@ -370,6 +414,9 @@ def write_file(path: str, content: str, append: bool = False) -> dict:
         target = resolve_file(path)
         _ensure_writable(target)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if not append and target.is_file() and target.stat().st_size > 0:
+            # Substituir sem aviso apagava o trabalho do usuário; guarda a versão anterior.
+            shutil.copy2(target, target.with_name(target.name + ".bak"))
         mode = "a" if append else "w"
         with target.open(mode, encoding="utf-8") as handle:
             handle.write(content if isinstance(content, str) else str(content))
@@ -404,6 +451,7 @@ def write_file(path: str, content: str, append: bool = False) -> dict:
 def read_file(path: str, max_chars: int = 12000) -> dict:
     try:
         target = resolve_file(path)
+        _ensure_readable(target)
         if not target.exists():
             return {"ok": False, "message": f"Arquivo não encontrado: {target}", "display": "Arquivo não encontrado"}
         if target.is_dir():
@@ -667,6 +715,7 @@ def copy_file(source: str, destination: str) -> dict:
         dst = resolve_file(destination)
         if not src.exists():
             return {"ok": False, "message": f"Origem não encontrada: {src}", "display": "Origem não encontrada"}
+        _ensure_readable(src)
         _ensure_writable(dst)
         if dst.is_dir() or destination.rstrip().endswith(("\\", "/")):
             dst = dst / src.name
@@ -704,6 +753,7 @@ def move_file(source: str, destination: str) -> dict:
         dst = resolve_file(destination)
         if not src.exists():
             return {"ok": False, "message": f"Origem não encontrada: {src}", "display": "Origem não encontrada"}
+        _ensure_readable(src)
         _ensure_writable(src)
         _ensure_writable(dst)
         if dst.is_dir() or destination.rstrip().endswith(("\\", "/")):
@@ -815,6 +865,16 @@ def open_item(path: str) -> dict:
                 target = as_folder
         if not target.exists():
             return {"ok": False, "message": f"Não encontrei: {target}", "display": "Não encontrado"}
+        if target.is_file() and is_executable_file(target):
+            return {
+                "ok": False,
+                "message": (
+                    f"'{target.name}' é um programa/script executável e o Jarvis não o abre "
+                    "automaticamente por segurança. Se o usuário realmente quiser executar, use "
+                    "run_command (que pede aprovação)."
+                ),
+                "display": "Executável bloqueado",
+            }
         if not _open_in_explorer(target):
             return {"ok": False, "message": f"Não consegui abrir: {target}", "display": "Falha ao abrir"}
     except Exception as exc:

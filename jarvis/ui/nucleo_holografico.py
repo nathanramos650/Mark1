@@ -675,12 +675,16 @@ class HologramWindow:
 class HologramRenderer:
     """Renderiza o núcleo sem janela própria e entrega PNGs para o Flet."""
 
-    def __init__(self, size: int = 460, fps: int = 15):
+    def __init__(self, size: int = 460, fps: int = 15, headless: bool = False):
         self.size = size
         self.fps = fps
+        self.headless = headless  # True no Android: não abre janela de display
         self._orb: TechOrb | None = None
         self._frame = b""
         self._frame_small = b""
+        self._frame_id = 0               # sobe a cada quadro novo: a UI só reenvia se mudou
+        self._active = threading.Event()  # limpo = pausado (janela minimizada)
+        self._active.set()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._pending_state: str | None = None
@@ -696,6 +700,18 @@ class HologramRenderer:
 
     def stop(self) -> None:
         self._stop.set()
+        self._active.set()  # acorda a thread caso esteja pausada, para ela encerrar
+
+    def pause(self) -> None:
+        """Para de renderizar (economiza CPU com a janela minimizada)."""
+        self._active.clear()
+
+    def resume(self) -> None:
+        self._active.set()
+
+    @property
+    def frame_id(self) -> int:
+        return self._frame_id
 
     def set_state(self, state: str) -> None:
         with self._lock:
@@ -722,7 +738,8 @@ class HologramRenderer:
         UI_SCALE = self.size / 900.0
 
         pygame.init()
-        pygame.display.set_mode((1, 1))
+        if not self.headless:
+            pygame.display.set_mode((1, 1))
         orb = TechOrb()
         self._orb = orb
         screen = pygame.Surface((W, H)).convert()
@@ -733,6 +750,10 @@ class HologramRenderer:
         last_tick = time.monotonic()
         try:
             while not self._stop.is_set():
+                if not self._active.is_set():
+                    self._active.wait(0.25)
+                    last_tick = time.monotonic()  # não acumula dt gigante ao voltar
+                    continue
                 started = time.monotonic()
                 # Lê e zera sob lock: antes, um set_state() feito pela interface entre a
                 # leitura e o "= None" era perdido e o núcleo ficava no estado errado.
@@ -765,6 +786,7 @@ class HologramRenderer:
                 small_buffer = io.BytesIO()
                 pygame.image.save(small, small_buffer, "PNG")
                 self._frame_small = small_buffer.getvalue()
+                self._frame_id += 1
 
                 elapsed = time.monotonic() - started
                 if elapsed < interval:

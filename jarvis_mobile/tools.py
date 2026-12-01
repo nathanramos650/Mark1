@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import ipaddress
+import socket
 import html
 import json
 import math
 import operator
+import os
 import re
+import shutil
+import sys
 import threading
 import time
 from collections import deque
@@ -247,6 +252,24 @@ def calculate(expression: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _ensure_public_host(url: str) -> None:
+    """Bloqueia localhost/rede interna em leitura e download (mesma regra do desktop)."""
+    host = urlparse(url).hostname or ""
+    if not host:
+        raise ValueError("URL sem endereço válido.")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError(f"Endereço local bloqueado: {host}")
+
+
 def _normalize_url(url: str) -> str:
     raw = (url or "").strip()
     if not raw:
@@ -307,6 +330,7 @@ def web_search(query: str) -> dict:
 def read_webpage(url: str, max_chars: int = 8000) -> dict:
     try:
         target = _normalize_url(url)
+        _ensure_public_host(target)
         response = requests.get(target, headers={"User-Agent": _UA}, timeout=25)
         response.raise_for_status()
         raw = response.text
@@ -352,6 +376,7 @@ def open_link(url: str) -> dict:
 def download_file(url: str, filename: str = "", folder: str = "downloads") -> dict:
     try:
         target = _normalize_url(url)
+        _ensure_public_host(target)
         destination = paths.resolve_folder(folder or "downloads")
         destination.mkdir(parents=True, exist_ok=True)
         name = paths.safe_name(filename) if filename.strip() else paths.safe_name(Path(urlparse(target).path).name or "download")
@@ -547,6 +572,100 @@ def read_file(path: str) -> dict:
         return {"ok": True, "message": f"Conteúdo de {target.name}:\n\n{body}" + ("\n[... truncado]" if truncated else ""), "display": f"Lido: {target.name}"}
     except Exception as exc:
         return {"ok": False, "message": f"Erro ao ler: {exc}", "display": "Falha ao ler"}
+
+
+@mobile_tool(
+    "copy_file",
+    "Copia um arquivo para outra pasta do celular.",
+    schema(
+        {
+            "source": {"type": "string", "description": "Arquivo de origem."},
+            "destination": {"type": "string", "description": "Pasta ou caminho de destino."},
+        },
+        ["source", "destination"],
+    ),
+    label="Copiar arquivo",
+)
+def copy_file(source: str, destination: str) -> dict:
+    try:
+        src = paths.resolve_file(source)
+        if not src.is_file():
+            return {"ok": False, "message": "Arquivo de origem não encontrado.", "display": "Origem não encontrada"}
+        dst = paths.resolve_file(destination)
+        if (
+            dst.is_dir()
+            or str(destination).rstrip().endswith(("\\", "/"))
+            or not dst.suffix  # "Documents" sem extensão = pasta
+        ):
+            dst = dst / src.name
+        if dst == src:
+            return {"ok": False, "message": "Origem e destino são o mesmo arquivo.", "display": "Nada a copiar"}
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst = paths.unique_path(dst)
+        shutil.copy2(src, dst)
+        return {"ok": True, "message": f"Copiado para {dst}", "path": str(dst), "display": f"Copiado: {dst.name}"}
+    except Exception as exc:
+        return {"ok": False, "message": f"Erro ao copiar: {exc}", "display": "Falha ao copiar"}
+
+
+@mobile_tool(
+    "file_info",
+    "Mostra tamanho, tipo e data de modificação de um arquivo ou pasta.",
+    schema({"path": {"type": "string", "description": "Caminho do arquivo ou pasta."}}, ["path"]),
+    label="Informações do arquivo",
+)
+def file_info(path: str) -> dict:
+    try:
+        target = paths.resolve_file(path)
+        if not target.exists():
+            return {"ok": False, "message": "Não encontrei o arquivo.", "display": "Não encontrado"}
+        stat = target.stat()
+        kind = "pasta" if target.is_dir() else "arquivo"
+        modified = datetime.fromtimestamp(stat.st_mtime).strftime("%d/%m/%Y %H:%M")
+        message = (
+            f"{target.name} ({kind})\nTamanho: {paths.human_size(stat.st_size)}\n"
+            f"Modificado em: {modified}"
+        )
+        return {"ok": True, "message": message, "display": f"{target.name}: {paths.human_size(stat.st_size)}"}
+    except Exception as exc:
+        return {"ok": False, "message": f"Erro: {exc}", "display": "Falha"}
+
+
+@mobile_tool(
+    "get_datetime",
+    "Diz a data, o dia da semana e a hora atuais.",
+    schema({}),
+    label="Data e hora",
+)
+def get_datetime() -> dict:
+    now = datetime.now()
+    weekdays = (
+        "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira",
+        "sexta-feira", "sábado", "domingo",
+    )
+    text = f"{weekdays[now.weekday()]}, {now:%d/%m/%Y} às {now:%H:%M}"
+    return {"ok": True, "message": text, "display": text}
+
+
+@mobile_tool(
+    "get_system_info",
+    "Mostra informações básicas do aparelho e do app.",
+    schema({}),
+    label="Informações do aparelho",
+)
+def get_system_info() -> dict:
+    try:
+        import platform
+
+        text = (
+            f"Sistema: Android ({platform.release()})\n"
+            f"Arquitetura: {platform.machine()}\n"
+            f"Python: {sys.version.split()[0]}\n"
+            f"Versão do app: {__import__('jarvis.version', fromlist=['VERSION']).VERSION}"
+        )
+        return {"ok": True, "message": text, "display": "Informações do aparelho"}
+    except Exception as exc:
+        return {"ok": False, "message": f"Erro: {exc}", "display": "Falha"}
 
 
 @mobile_tool(

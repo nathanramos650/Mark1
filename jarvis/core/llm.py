@@ -93,10 +93,20 @@ def _error_text(response: requests.Response) -> str:
     return f"HTTP {response.status_code}: {str(data)[:400]}"
 
 
+def _retry_delay(response: requests.Response, attempt: int) -> float:
+    """Espera antes de tentar de novo: respeita Retry-After e cresce a cada tentativa."""
+    header = response.headers.get("Retry-After", "")
+    try:
+        return min(max(float(header), 0.5), 20.0)
+    except (TypeError, ValueError):
+        return min(1.5 * (2**attempt), 12.0)
+
+
 def _post(url: str, payload: dict, headers: dict, timeout: int = 180) -> dict:
-    """POST com uma tentativa extra em erros temporários (429/5xx)."""
+    """POST com até 3 tentativas em erros temporários (429/5xx), com espera crescente."""
     last_error = ""
-    for attempt in range(2):
+    attempts = 3
+    for attempt in range(attempts):
         try:
             response = requests.post(url, json=payload, headers=headers, timeout=timeout)
         except requests.exceptions.Timeout as exc:
@@ -115,8 +125,8 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 180) -> dict:
                 raise LLMError("O provedor devolveu uma resposta inválida (não é JSON).") from exc
 
         last_error = _error_text(response)
-        if response.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-            time.sleep(1.5)
+        if response.status_code in (429, 500, 502, 503, 504, 529) and attempt < attempts - 1:
+            time.sleep(_retry_delay(response, attempt))
             continue
         raise LLMError(last_error)
 
@@ -416,7 +426,9 @@ def _chat_anthropic(provider, messages, tools, temperature, max_tokens) -> Reply
             if blocks:
                 push("assistant", blocks)
         else:
-            push("user", [{"type": "text", "text": _as_text(m.get("content"))}])
+            user_text = _as_text(m.get("content"))
+            if user_text.strip():  # a API rejeita bloco de texto vazio com HTTP 400
+                push("user", [{"type": "text", "text": user_text}])
 
     if not conversation:
         conversation.append({"role": "user", "content": [{"type": "text", "text": "Olá"}]})
@@ -444,7 +456,15 @@ def _chat_anthropic(provider, messages, tools, temperature, max_tokens) -> Reply
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
     }
-    data = _post(url, payload, headers)
+    try:
+        data = _post(url, payload, headers)
+    except LLMError as exc:
+        # Alguns modelos novos não aceitam o parâmetro temperature: tenta sem ele.
+        if "temperature" in str(exc).lower() and "temperature" in payload:
+            payload.pop("temperature", None)
+            data = _post(url, payload, headers)
+        else:
+            raise
 
     text_parts: list[str] = []
     calls: list[ToolCall] = []

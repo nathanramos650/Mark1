@@ -6,6 +6,16 @@ Versão Flet do Jarvis com ferramentas nativas do celular. O código-fonte fica 
 ## O que funciona
 
 - **Chat e memória**: mesmo cérebro do Jarvis (LLM, histórico, fatos lembrados).
+- **Núcleo holográfico**: no topo do chat, com anéis, partículas e brilho iguais aos do
+  desktop, e cores para repouso/processando/respondendo. Pausa em segundo plano. Tenta
+  usar o renderizador pygame do desktop e cai para a versão nativa se o pacote não existir
+  no Android (é o caso neste build).
+- **Cancelar**: botão ⏹ durante a resposta (equivalente ao "parar" do desktop).
+- **Modelos**: seleção por dropdown com "Buscar modelos" — não é preciso digitar o ID.
+- **HTTP 429**: se o modelo der limite de requisição, o app troca para o "modelo alternativo"
+  escolhido em Ajustes (ou para outro provedor com chave salva) e avisa no chat. Modelos
+  `:free` do OpenRouter têm limite compartilhado; uma chave gratuita do Gemini/Groq é mais
+  estável.
 - **Voz**: microfone para ditar + respostas faladas. Síntese com Fish Audio (chave em
   Configurações) ou TTS público como fallback; transcrição pela API OpenAI-compatible
   configurada (Whisper).
@@ -48,9 +58,10 @@ O script monta uma pasta temporária (`build\mobile_app`) com um `requirements.t
 do celular — sem `flet-desktop`, `pygame`, `psutil` etc., que não existem para Android —
 e depois copia o APK para **`build\apk\JarvisMobile.apk`**.
 
-**APK já gerado neste projeto:** `build\apk\JarvisMobile.apk` (68 MB, pacote
-`com.jarvis.app`, label “Jarvis”, com permissões de câmera, microfone, localização e
-armazenamento).
+**APK já gerado neste projeto:** `build\apk\JarvisMobile.apk` (~81 MB, pacote
+`com.jarvis.app`, versão `1.0.1`, versionCode gerado do timestamp — isso permite
+instalar por cima da versão anterior). O script usa a versão de `jarvis/version.py`
+e um `--build-number` novo a cada build.
 
 Copie o APK para o celular e instale (é preciso permitir “instalar apps desconhecidos”)
 ou use `adb install build\apk\JarvisMobile.apk`.
@@ -66,10 +77,17 @@ quando o sistema pedir acesso a um arquivo específico.
 
 Abra **Ajustes** no app e informe:
 
-- **Provedor/modelo/API key**: a mesma chave usada no desktop.
-- **Fish Audio API key** (opcional): voz de melhor qualidade. Sem ela, o app usa um TTS
-  público (depende de internet).
+- **Provedor/modelo/API key**: a mesma chave usada no desktop. O celular tem um
+  `config.json` próprio — a configuração do PC **não é copiada automaticamente**.
+- **Testar conexão**: confirma a chave antes de usar o chat.
+- **Fish Audio API key**: o `gerar_apk.bat` já injeta no APK a chave salva no desktop,
+  então o campo vem preenchido. Atenção: isso significa que a chave fica dentro do APK —
+  qualquer pessoa com o arquivo consegue lê-la. Se for compartilhar o APK, limpe o campo
+  antes de gerar. Sem chave, o app usa um TTS público.
+- **Arquivos**: copiar, ver informações, data/hora e dados do aparelho também funcionam.
 - **Falar respostas**: liga a voz nas respostas.
+- **Voz por microfone**: a transcrição usa o provedor ativo quando compatível e,
+  se falhar, tenta OpenAI/Groq (quando há chave salva). Sem nenhum desses, use o teclado.
 
 ## Testes
 

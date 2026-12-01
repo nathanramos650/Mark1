@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import traceback
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,12 @@ from jarvis import updater
 from jarvis.config import Config, PROVIDERS_BY_ID
 from jarvis.core.agent import Agent
 from jarvis.version import VERSION
-from jarvis.core.llm import LLMError
+from jarvis.core.llm import LLMError, chat, list_models, test_connection
+from jarvis.ui import theme
 from jarvis.core.sessions import load_sessions, new_session, save_sessions, title_from
 
 from . import paths
+from .nucleo import create_nucleo
 from .prompt import system_prompt
 from .runtime import runtime
 from .tools import MobileToolkit, register_camera_path
@@ -25,6 +28,27 @@ from .voice import synthesize, transcribe
 
 Icons = ft.Icons
 Colors = ft.Colors
+
+# Modelos para tentar automaticamente quando o principal devolve HTTP 429.
+_FALLBACK_SUGGESTIONS = (
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "openai/gpt-4o-mini",
+    "google/gemini-2.0-flash",
+)
+
+
+def _friendly_error(message: str) -> str:
+    lowered = message.lower()
+    if "429" in message or "rate limit" in lowered:
+        return (
+            "O provedor atingiu o limite de requisições (HTTP 429). "
+            "Aguarde alguns segundos ou escolha outro modelo em Ajustes."
+        )
+    if "timeout" in lowered or "demorou demais" in lowered:
+        return "O modelo demorou demais para responder. Tente novamente."
+    return f"Não consegui completar: {message}"
 
 
 class JarvisApp:
@@ -39,14 +63,19 @@ class JarvisApp:
             confirm=lambda title, detail: True,
             toolkit=MobileToolkit,
             prompt_fn=system_prompt,
+            cancelled=lambda: self._cancel_event.is_set(),
         )
         self.recording = False
         self.busy = False
+        self._cancel_event = threading.Event()
         self._update_info: updater.UpdateInfo | None = None
 
         paths._ensure_dirs()
         self._configure_page()
         self._build_shared_controls()
+        # Mesmo renderizador do desktop, com fallback nativo se pygame faltar.
+        self.nucleo = create_nucleo(page, size=150, fps=12)
+        page.on_app_lifecycle_state_change = self.nucleo.on_lifecycle
         self._build_chat_view()
         self._build_files_view()
         self._build_settings_view()
@@ -61,7 +90,11 @@ class JarvisApp:
         page.theme_mode = ft.ThemeMode.DARK
         page.padding = 0
         page.spacing = 0
-        page.bgcolor = "#0B1020"
+        page.bgcolor = theme.BG
+        page.theme = ft.Theme(
+            font_family="Segoe UI",
+            color_scheme_seed=theme.ACCENT,
+        )
 
     def _load_session(self) -> dict:
         sessions = load_sessions()
@@ -81,8 +114,10 @@ class JarvisApp:
             logging.debug("Falha ao salvar sessão", exc_info=True)
 
     def _build_shared_controls(self) -> None:
-        self.status = ft.Text("", size=12, color=Colors.GREY_400)
-        self.progress = ft.ProgressRing(width=16, height=16, stroke_width=2, visible=False)
+        self.status = ft.Text("", size=12, color=theme.MUTED)
+        self.progress = ft.ProgressRing(
+            width=16, height=16, stroke_width=2, visible=False, color=theme.CYAN
+        )
         # Controles de plataforma são criados SOB DEMANDA: no Android, criar
         # AudioRecorder/Geolocator/PermissionHandler na inicialização pode
         # derrubar o app e deixar a tela preta.
@@ -127,60 +162,120 @@ class JarvisApp:
             return False
 
     def notify(self, message: str) -> None:
-        async def show() -> None:
-            self.page.show_snack_bar(ft.SnackBar(ft.Text(message)))
+        # show_snack_bar() não existe no Flet 0.28. page.open() é síncrona e
+        # funciona mesmo quando chamada da thread do agente.
         try:
-            self.page.run_task(show)
+            self.page.open(ft.SnackBar(ft.Text(message)))
         except Exception:
-            pass
+            logging.debug("Falha ao mostrar aviso", exc_info=True)
 
     # ------------------------------------------------------------------
     # Chat
     # ------------------------------------------------------------------
     def _bubble(self, text: str, user: bool = False) -> ft.Container:
-        color = "#1E3A5F" if user else "#16233A"
+        radius = ft.border_radius.only(
+            top_left=16 if user else 4,
+            top_right=16 if not user else 4,
+            bottom_left=16,
+            bottom_right=16,
+        )
         return ft.Container(
-            content=ft.Text(text, size=14, color=Colors.WHITE, selectable=True),
-            bgcolor=color,
-            border_radius=ft.border_radius.all(14),
-            padding=12,
-            margin=ft.margin.only(left=40 if user else 0, right=0 if user else 40),
+            content=ft.Text(text, size=14, color=theme.TEXT, selectable=True),
+            bgcolor=theme.ACCENT if user else theme.alpha(theme.SURFACE, 0.92),
+            border=None if user else ft.border.all(1, theme.BORDER_SOFT),
+            border_radius=radius,
+            padding=ft.padding.symmetric(horizontal=13, vertical=10),
+            margin=ft.margin.only(left=44 if user else 0, right=0 if user else 44),
             width=self.page.width * 0.82 if self.page.width else 320,
+            shadow=ft.BoxShadow(
+                blur_radius=14,
+                color=theme.alpha(theme.ACCENT if user else theme.CYAN, 0.14),
+            ),
         )
 
     def _chip(self, text: str, ok: bool = True) -> ft.Container:
         return ft.Container(
-            content=ft.Text(text, size=11, color=Colors.GREEN_200 if ok else Colors.ORANGE_200),
-            bgcolor="#14243B",
-            border_radius=ft.border_radius.all(10),
+            content=ft.Text(
+                text, size=11, color=theme.GREEN if ok else theme.YELLOW
+            ),
+            bgcolor=theme.alpha(theme.SURFACE_2, 0.85),
+            border=ft.border.all(1, theme.BORDER_SOFT),
+            border_radius=10,
             padding=ft.padding.symmetric(horizontal=10, vertical=5),
             margin=ft.margin.only(left=40),
         )
 
     def _build_chat_view(self) -> None:
-        self.chat = ft.ListView(expand=True, spacing=8, padding=12, auto_scroll=True)
+        self.chat = ft.ListView(
+            expand=True, spacing=8,
+            padding=ft.padding.symmetric(horizontal=10, vertical=12),
+            auto_scroll=True,
+        )
         self.input = ft.TextField(
             hint_text="Diga: Jarvis, cria uma pasta na Downloads...",
+            hint_style=ft.TextStyle(color=theme.DIM),
             expand=True,
             multiline=True,
             min_lines=1,
             max_lines=4,
             on_submit=self.send,
+            color=theme.TEXT,
+            filled=True,
+            fill_color=theme.INPUT_BG,
+            border_color=theme.BORDER,
+            focused_border_color=theme.CYAN,
+            border_radius=14,
             text_style=ft.TextStyle(size=14),
         )
-        self.mic_button = ft.IconButton(icon=Icons.MIC, tooltip="Falar", on_click=self.toggle_recording)
-        self.send_button = ft.IconButton(icon=Icons.SEND, tooltip="Enviar", on_click=self.send)
-        attach = ft.IconButton(icon=Icons.ATTACH_FILE, tooltip="Anexar arquivo", on_click=self.pick_file)
-        image = ft.IconButton(icon=Icons.PHOTO_LIBRARY, tooltip="Escolher foto", on_click=self.pick_image)
-        camera = ft.IconButton(icon=Icons.CAMERA_ALT, tooltip="Abrir câmera", on_click=self.open_camera)
-        clear = ft.IconButton(icon=Icons.DELETE_SWEEP, tooltip="Limpar conversa", on_click=self.clear_chat)
+        icon_style = ft.ButtonStyle(color=theme.CYAN)
+        self.mic_button = ft.IconButton(icon=Icons.MIC, tooltip="Falar", on_click=self.toggle_recording, style=icon_style)
+        self.send_button = ft.IconButton(
+            icon=Icons.SEND, tooltip="Enviar", on_click=self.send,
+            style=ft.ButtonStyle(color=ft.Colors.WHITE, bgcolor=theme.ACCENT),
+        )
+        self.stop_button = ft.IconButton(
+            icon=Icons.STOP, tooltip="Cancelar", on_click=self._stop,
+            style=ft.ButtonStyle(color=ft.Colors.WHITE, bgcolor=theme.RED),
+            visible=False,
+        )
+        attach = ft.IconButton(icon=Icons.ATTACH_FILE, tooltip="Anexar arquivo", on_click=self.pick_file, style=icon_style)
+        image = ft.IconButton(icon=Icons.PHOTO_LIBRARY, tooltip="Escolher foto", on_click=self.pick_image, style=icon_style)
+        camera = ft.IconButton(icon=Icons.CAMERA_ALT, tooltip="Abrir câmera", on_click=self.open_camera, style=icon_style)
+        clear = ft.IconButton(icon=Icons.DELETE_SWEEP, tooltip="Limpar conversa", on_click=self.clear_chat, style=icon_style)
+
+        header = ft.Container(
+            padding=ft.padding.symmetric(horizontal=14, vertical=10),
+            bgcolor=theme.alpha(theme.PANEL, 0.9),
+            border=ft.border.only(bottom=ft.BorderSide(1, theme.BORDER_SOFT)),
+            content=ft.Row(
+                [
+                    ft.Row(
+                        [
+                            ft.Container(width=8, height=8, border_radius=4, bgcolor=theme.CYAN),
+                            ft.Text("JARVIS", size=15, color=theme.TEXT, weight=ft.FontWeight.W_700),
+                            ft.Text("assistente", size=10, color=theme.DIM),
+                        ],
+                        spacing=8,
+                    ),
+                    clear,
+                ],
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            ),
+        )
 
         self.chat_view = ft.Column(
             [
-                ft.Row([ft.Text("🤖 Jarvis", size=18, weight=ft.FontWeight.BOLD), clear], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                header,
+                ft.Container(
+                    padding=ft.padding.only(top=4, bottom=2),
+                    content=ft.Row([self.nucleo.root], alignment=ft.MainAxisAlignment.CENTER),
+                ),
                 self.chat,
                 ft.Row([self.status, self.progress], alignment=ft.MainAxisAlignment.CENTER),
-                ft.Row([self.input, self.mic_button, self.send_button]),
+                ft.Container(
+                    padding=ft.padding.symmetric(horizontal=10, vertical=6),
+                    content=ft.Row([self.input, self.mic_button, self.send_button, self.stop_button]),
+                ),
                 ft.Row([attach, image, camera], alignment=ft.MainAxisAlignment.CENTER),
             ],
             expand=True,
@@ -193,38 +288,156 @@ class JarvisApp:
             elif role == "assistant" and message.get("content"):
                 self.chat.controls.append(self._bubble(str(message["content"])))
 
+        if not self.config.is_ready():
+            self.chat.controls.append(
+                ft.Container(
+                    data="setup-hint",
+                    content=ft.Column(
+                        [
+                            ft.Text(
+                                "Configure o provedor e a API key em Ajustes para começar.",
+                                size=12, color=theme.YELLOW,
+                            ),
+                            ft.ElevatedButton(
+                                "Ir para Ajustes", on_click=self._go_settings,
+                                style=ft.ButtonStyle(bgcolor=theme.ACCENT, color=ft.Colors.WHITE),
+                            ),
+                        ],
+                        spacing=6,
+                    ),
+                    padding=14,
+                    bgcolor=theme.alpha(theme.SURFACE_2, 0.8),
+                    border=ft.border.all(1, theme.BORDER),
+                    border_radius=12,
+                )
+            )
+
     async def send(self, event: ft.ControlEvent | None = None) -> None:
         text = (self.input.value or "").strip()
         if not text or self.busy:
             return
+        if not self.config.is_ready():
+            self.status.value = "Configure um provedor e uma API key em Ajustes primeiro."
+            await self._update()
+            return
         self.input.value = ""
         self.busy = True
-        self.send_button.disabled = True
+        self._cancel_event.clear()
+        self.send_button.visible = False
+        self.stop_button.visible = True
         self.chat.controls.append(self._bubble(text, user=True))
         await self._update()
         await self._respond(text)
 
+    def _stop(self, event: ft.ControlEvent | None = None) -> None:
+        if not self.busy:
+            return
+        self._cancel_event.set()
+        self.status.value = "Cancelando..."
+        self.stop_button.disabled = True
+        self.page.run_task(self._update)
+
+    def _fallback_model(self) -> str:
+        entry = self.config.providers.get(self.config.active_provider) or {}
+        fallback = (entry.get("fallback_model") or "").strip()
+        current = (entry.get("model") or "").strip()
+        return fallback if fallback and fallback != current else ""
+
+    def _alternative_providers(self) -> list[dict]:
+        found: list[dict] = []
+        for provider_id in ("google", "groq", "openai", "deepseek", "mistral"):
+            if provider_id == self.config.active_provider:
+                continue
+            entry = self.config.providers.get(provider_id) or {}
+            if not (entry.get("api_key") or "").strip():
+                continue
+            provider = self.config.provider(provider_id)
+            if provider.get("model") or provider.get("kind") == "opencode":
+                found.append(provider)
+        return found
+
+    async def _try_fallbacks(self, text: str) -> str:
+        """Tenta outro modelo e depois outros provedores antes de desistir."""
+        fallback = self._fallback_model()
+        if fallback:
+            entry = self.config.providers.setdefault(self.config.active_provider, {})
+            original = entry.get("model")
+            entry["model"] = fallback
+            self.status.value = "Trocando de modelo..."
+            await self._update()
+            try:
+                answer = await asyncio.to_thread(self.agent.run, self.history, text)
+                if answer:
+                    self.chat.controls.append(self._chip("Usei o modelo alternativo.", ok=True))
+                    return answer
+            except Exception:
+                logging.debug("Fallback de modelo falhou", exc_info=True)
+            finally:
+                if original is None:
+                    entry.pop("model", None)
+                else:
+                    entry["model"] = original
+
+        for provider in self._alternative_providers():
+            self.status.value = "Tentando outro provedor..."
+            await self._update()
+            try:
+                reply = await asyncio.to_thread(
+                    chat, provider, [{"role": "user", "content": text}], None
+                )
+                if reply.text.strip():
+                    self.chat.controls.append(self._chip("Usei outro provedor.", ok=True))
+                    return reply.text.strip()
+            except Exception:
+                logging.debug("Fallback de provedor falhou", exc_info=True)
+        return ""
+
     async def _respond(self, text: str) -> None:
         self.status.value = "Pensando..."
         self.progress.visible = True
+        self.nucleo.set_state("processing")
         await self._update()
         try:
             answer = await asyncio.to_thread(self.agent.run, self.history, text)
-            if answer:
+            if self._cancel_event.is_set() or not answer:
+                self.chat.controls.append(self._chip("Tarefa cancelada.", ok=False))
+            else:
                 self.chat.controls.append(self._bubble(answer))
+            self.nucleo.set_state("responding")
+            self.nucleo.feed(1.0)
             self._save_session()
             if answer and self.config.speak_replies:
                 await asyncio.to_thread(self.speak, answer)
         except LLMError as exc:
-            self.chat.controls.append(self._chip(f"Não consegui completar: {exc}", ok=False))
+            message = str(exc)
+            if "429" in message or "rate limit" in message.lower():
+                self.chat.controls.append(
+                    self._chip("Limite do modelo atingido. Tentando alternativas...", ok=True)
+                )
+                await self._update()
+                answer = await self._try_fallbacks(text)
+                if answer:
+                    self.chat.controls.append(self._bubble(answer))
+                    self._save_session()
+                    if self.config.speak_replies:
+                        await asyncio.to_thread(self.speak, answer)
+                else:
+                    self.chat.controls.append(self._chip(_friendly_error(message), ok=False))
+            else:
+                self.chat.controls.append(self._chip(_friendly_error(message), ok=False))
         except Exception as exc:
-            self.chat.controls.append(self._chip(f"Não consegui completar: {type(exc).__name__}", ok=False))
+            self.chat.controls.append(
+                self._chip(f"Erro: {type(exc).__name__}: {exc}", ok=False)
+            )
             logging.warning("Falha no agente mobile", exc_info=True)
         finally:
             self.status.value = ""
             self.progress.visible = False
             self.busy = False
-            self.send_button.disabled = False
+            self.send_button.visible = True
+            self.stop_button.visible = False
+            self.stop_button.disabled = False
+            self.nucleo.set_state("idle")
             await self._update()
 
     def _emit(self, kind: str, payload: dict[str, Any]) -> None:
@@ -236,6 +449,7 @@ class JarvisApp:
                 label = str(payload.get("label") or payload.get("name") or "ferramenta")
                 ok = bool(payload.get("ok"))
                 self.chat.controls.append(self._chip(f"{'✓' if ok else '✗'} {label}", ok=ok))
+                self.nucleo.feed(0.9)
             await self._update()
         try:
             self.page.run_task(apply)
@@ -243,10 +457,12 @@ class JarvisApp:
             pass
 
     async def _update(self) -> None:
+        # update_async() foi removido no Flet 0.28: chamava um método inexistente
+        # e engolia o erro, então nada da interface mobile era atualizado.
         try:
-            await self.page.update_async()
+            self.page.update()
         except Exception:
-            pass
+            logging.debug("Falha ao atualizar a interface mobile", exc_info=True)
 
     async def clear_chat(self, event: ft.ControlEvent) -> None:
         self.history.clear()
@@ -300,7 +516,9 @@ class JarvisApp:
                 if called:
                     await self.send()
                 return
-        self.status.value = "Não entendi o áudio. Tente digitar."
+        self.status.value = (
+            "Não consegui transcrever. Configure OpenAI ou Groq para voz, ou use o teclado."
+        )
         await self._update()
 
     async def _on_recorder_state(self, event: ft.ControlEvent) -> None:
@@ -352,19 +570,72 @@ class JarvisApp:
         await self._update()
 
     # ------------------------------------------------------------------
+    # Estilos compartilhados (mesma paleta do desktop)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _field(label: str, value: str = "", password: bool = False, **kwargs) -> ft.TextField:
+        return ft.TextField(
+            label=label, value=value, password=password, expand=True,
+            color=theme.TEXT, filled=True, fill_color=theme.INPUT_BG,
+            border_color=theme.BORDER, focused_border_color=theme.CYAN,
+            border_radius=10, label_style=ft.TextStyle(color=theme.MUTED),
+            **kwargs,
+        )
+
+    @staticmethod
+    def _dropdown(label: str, value=None, options=None, **kwargs) -> ft.Dropdown:
+        return ft.Dropdown(
+            label=label, value=value, options=options or [], expand=True,
+            color=theme.TEXT, filled=True, fill_color=theme.INPUT_BG,
+            border_color=theme.BORDER, focused_border_color=theme.CYAN,
+            border_radius=10, label_style=ft.TextStyle(color=theme.MUTED),
+            **kwargs,
+        )
+
+    @staticmethod
+    def _primary(text: str, icon=None, on_click=None) -> ft.ElevatedButton:
+        return ft.ElevatedButton(
+            text, icon=icon, on_click=on_click,
+            style=ft.ButtonStyle(bgcolor=theme.ACCENT, color=ft.Colors.WHITE),
+        )
+
+    @staticmethod
+    def _secondary(text: str, icon=None, on_click=None) -> ft.TextButton:
+        return ft.TextButton(
+            text, icon=icon, on_click=on_click,
+            style=ft.ButtonStyle(color=theme.CYAN),
+        )
+
+    @staticmethod
+    def _title(text: str, emoji: str = "") -> ft.Text:
+        return ft.Text(
+            f"{emoji} {text}".strip(), size=18, weight=ft.FontWeight.W_700,
+            color=theme.TEXT,
+        )
+
+    # ------------------------------------------------------------------
     # Arquivos
     # ------------------------------------------------------------------
     def _build_files_view(self) -> None:
-        self.folder_input = ft.TextField(label="Pasta", value="downloads", expand=True)
-        self.files_result = ft.Text("", size=13, selectable=True)
+        self.folder_input = self._field("Pasta", "downloads")
+        self.files_result = ft.Text("", size=13, selectable=True, color=theme.TEXT_SOFT)
         self.files_view = ft.Column(
             [
-                ft.Text("📁 Arquivos do celular", size=18, weight=ft.FontWeight.BOLD),
-                ft.Row([self.folder_input, ft.ElevatedButton("Listar", on_click=self.list_folder)]),
-                ft.Text("Pastas: downloads, documentos, imagens, musicas, videos, app", size=11, color=Colors.GREY_400),
-                ft.Container(content=self.files_result, expand=True, padding=10),
+                self._title("Arquivos do celular", "📁"),
+                ft.Row([self.folder_input, self._primary("Listar", Icons.LIST, self.list_folder)]),
+                ft.Text(
+                    "Pastas: downloads, documentos, imagens, musicas, videos, app",
+                    size=11, color=theme.DIM,
+                ),
+                ft.Container(
+                    content=self.files_result, expand=True, padding=14,
+                    bgcolor=theme.alpha(theme.SURFACE, 0.9),
+                    border=ft.border.all(1, theme.BORDER_SOFT),
+                    border_radius=12,
+                ),
             ],
             expand=True,
+            spacing=10,
         )
 
     async def list_folder(self, event: ft.ControlEvent) -> None:
@@ -381,79 +652,167 @@ class JarvisApp:
     def _build_settings_view(self) -> None:
         provider = PROVIDERS_BY_ID.get(self.config.active_provider, {})
         entry = self.config.providers.get(self.config.active_provider, {})
-        self.provider_dropdown = ft.Dropdown(
-            label="Provedor",
-            value=self.config.active_provider,
-            options=[ft.dropdown.Option(key, text=item["name"]) for key, item in PROVIDERS_BY_ID.items()],
+        self.provider_dropdown = self._dropdown(
+            "Provedor", self.config.active_provider,
+            [ft.dropdown.Option(key, text=item["name"]) for key, item in PROVIDERS_BY_ID.items()],
             on_change=self._on_provider_change,
-            expand=True,
         )
-        self.model_input = ft.TextField(label="Modelo", value=entry.get("model", ""), expand=True)
-        self.key_input = ft.TextField(label="API key", value=entry.get("api_key", ""), password=True, expand=True)
-        self.fish_input = ft.TextField(label="Fish Audio API key (voz)", value=self.config.fish_audio_api_key or "", password=True, expand=True)
-        self.speak_switch = ft.Switch(label="Falar respostas", value=bool(self.config.speak_replies))
-        self.update_repo_field = ft.TextField(
-            label="Repositório GitHub", value=self.config.github_repo or "nathanramos650/Mark1", expand=True
+        model_defaults = provider.get("models") or []
+        current_model = entry.get("model") or (model_defaults[0] if model_defaults else "")
+        model_options = [
+            ft.dropdown.Option(name) for name in dict.fromkeys([current_model, *model_defaults]) if name
+        ]
+        self.model_dropdown = self._dropdown("Modelo", current_model or None, model_options)
+        fallback_names = list(
+            dict.fromkeys(
+                [
+                    *(model_defaults or []),
+                    *(_FALLBACK_SUGGESTIONS if self.config.active_provider == "openrouter" else []),
+                ]
+            )
         )
-        self.update_token_field = ft.TextField(
-            label="Token GitHub (repo privado)",
-            value=self.config.github_token or "",
-            password=True,
-            expand=True,
+        self.fallback_dropdown = self._dropdown(
+            "Modelo alternativo (se der HTTP 429)",
+            entry.get("fallback_model") or None,
+            [ft.dropdown.Option(name) for name in fallback_names],
         )
-        self.update_switch = ft.Switch(label="Atualizações ativadas", value=bool(self.config.update_enabled))
+        self.fetch_models_btn = self._secondary(
+            "Buscar modelos", Icons.REFRESH, self.fetch_models
+        )
+        self.models_status = ft.Text("", size=11, color=theme.MUTED)
+        self.key_input = self._field("API key", entry.get("api_key", ""), password=True)
+        self.fish_input = self._field(
+            "Fish Audio API key (voz)", self.config.fish_audio_api_key or "", password=True
+        )
+        self.speak_switch = ft.Switch(
+            label="Falar respostas", value=bool(self.config.speak_replies),
+            active_color=theme.ACCENT, active_track_color=theme.SURFACE_2,
+        )
+        self.update_repo_field = self._field(
+            "Repositório GitHub", self.config.github_repo or "nathanramos650/Mark1"
+        )
+        self.update_token_field = self._field(
+            "Token GitHub (repo privado)", self.config.github_token or "", password=True
+        )
+        self.update_switch = ft.Switch(
+            label="Atualizações ativadas", value=bool(self.config.update_enabled),
+            active_color=theme.ACCENT, active_track_color=theme.SURFACE_2,
+        )
         self.update_start_switch = ft.Switch(
-            label="Verificar ao abrir", value=bool(self.config.update_check_on_start)
+            label="Verificar ao abrir", value=bool(self.config.update_check_on_start),
+            active_color=theme.ACCENT, active_track_color=theme.SURFACE_2,
         )
-        self.update_status = ft.Text("", size=12, color=Colors.GREY_400)
-        self.settings_status = ft.Text("")
+        self.update_status = ft.Text("", size=12, color=theme.MUTED)
+        self.settings_status = ft.Text("", size=12, color=theme.CYAN)
+        divider = ft.Divider(height=1, color=theme.BORDER_SOFT)
 
         self.settings_view = ft.Column(
             [
-                ft.Text("⚙️ Configurações", size=18, weight=ft.FontWeight.BOLD),
+                self._title("Configurações", "⚙️"),
                 self.provider_dropdown,
-                self.model_input,
+                ft.Row([self.model_dropdown, self.fetch_models_btn]),
+                self.models_status,
                 self.key_input,
                 self.fish_input,
                 self.speak_switch,
-                ft.Divider(),
-                ft.Text("Atualizações via GitHub", size=14, weight=ft.FontWeight.BOLD),
+                divider,
+                ft.Text("Atualizações via GitHub", size=14, weight=ft.FontWeight.W_600, color=theme.CYAN),
                 self.update_repo_field,
                 self.update_token_field,
                 self.update_switch,
                 self.update_start_switch,
                 ft.Row([
-                    ft.ElevatedButton("Verificar atualização", icon=Icons.UPDATE, on_click=self.check_update),
-                    ft.ElevatedButton("Baixar APK", icon=Icons.DOWNLOAD, on_click=self.install_update),
+                    self._primary("Verificar atualização", Icons.UPDATE, self.check_update),
+                    self._primary("Baixar APK", Icons.DOWNLOAD, self.install_update),
                 ]),
                 self.update_status,
-                ft.Divider(),
+                divider,
                 ft.Row([
-                    ft.ElevatedButton("Salvar", icon=Icons.SAVE, on_click=self.save_settings),
-                    ft.TextButton("Permissões", icon=Icons.SECURITY, on_click=self.ask_permissions),
-                    ft.TextButton("Testar voz", icon=Icons.VOLUME_UP, on_click=self.test_voice),
+                    self._primary("Salvar", Icons.SAVE, self.save_settings),
+                    self._secondary("Testar conexão", Icons.WIFI, self.test_connection),
+                ]),
+                ft.Row([
+                    self._secondary("Permissões", Icons.SECURITY, self.ask_permissions),
+                    self._secondary("Testar voz", Icons.VOLUME_UP, self.test_voice),
                 ]),
                 self.settings_status,
                 ft.Text(
-                    "Dica: no Android, permita Microfone, Localização e Fotos quando o sistema pedir.",
-                    size=12, color=Colors.GREY_400,
+                    "Dica: permita Microfone, Localização e Fotos quando o sistema pedir.",
+                    size=12, color=theme.DIM,
                 ),
             ],
             expand=True,
+            spacing=10,
             scroll=ft.ScrollMode.AUTO,
         )
 
     async def _on_provider_change(self, event: ft.ControlEvent) -> None:
-        entry = self.config.providers.get(self.provider_dropdown.value or "", {})
-        self.model_input.value = entry.get("model", "")
+        provider_id = self.provider_dropdown.value or "openai"
+        entry = self.config.providers.get(provider_id, {})
+        model_defaults = PROVIDERS_BY_ID.get(provider_id, {}).get("models") or []
+        current = entry.get("model") or (model_defaults[0] if model_defaults else "")
+        self.model_dropdown.options = [
+            ft.dropdown.Option(name) for name in dict.fromkeys([current, *model_defaults]) if name
+        ]
+        self.model_dropdown.value = current or None
+        fallback_names = list(
+            dict.fromkeys(
+                [
+                    *model_defaults,
+                    *(_FALLBACK_SUGGESTIONS if provider_id == "openrouter" else []),
+                ]
+            )
+        )
+        self.fallback_dropdown.options = [ft.dropdown.Option(name) for name in fallback_names]
+        self.fallback_dropdown.value = entry.get("fallback_model") or None
         self.key_input.value = entry.get("api_key", "")
+        self.models_status.value = "Toque em 'Buscar modelos' para ver a lista do provedor."
         await self._update()
+
+    def _collect_provider(self) -> dict:
+        provider_id = self.provider_dropdown.value or "openai"
+        provider = self.config.provider(provider_id)
+        provider["api_key"] = (self.key_input.value or "").strip()
+        provider["model"] = (self.model_dropdown.value or "").strip()
+        return provider
+
+    async def fetch_models(self, event: ft.ControlEvent | None = None) -> None:
+        await self.save_settings(None)
+        self.fetch_models_btn.disabled = True
+        self.models_status.value = "Buscando modelos..."
+        await self._update()
+        provider_id = self.provider_dropdown.value or "openai"
+        try:
+            models = await asyncio.to_thread(list_models, self._collect_provider())
+        except Exception as exc:
+            fallbacks = PROVIDERS_BY_ID.get(provider_id, {}).get("models") or []
+            if fallbacks:
+                self.model_dropdown.options = [ft.dropdown.Option(name) for name in fallbacks]
+                if not self.model_dropdown.value:
+                    self.model_dropdown.value = fallbacks[0]
+            self.models_status.value = f"Falha ao buscar: {exc}. Usando modelos padrão."
+        else:
+            current = (self.model_dropdown.value or "").strip()
+            options: list[ft.dropdown.Option] = []
+            if current and current not in models:
+                options.append(ft.dropdown.Option(current, text=f"{current} (atual)"))
+            options.extend(ft.dropdown.Option(name) for name in models)
+            self.model_dropdown.options = options
+            if current and current in models:
+                self.model_dropdown.value = current
+            elif models:
+                self.model_dropdown.value = models[0]
+            self.models_status.value = f"{len(models)} modelo(s) disponível(is)."
+        finally:
+            self.fetch_models_btn.disabled = False
+            await self._update()
 
     async def save_settings(self, event: ft.ControlEvent) -> None:
         provider_id = self.provider_dropdown.value or "openai"
         self.config.active_provider = provider_id
         entry = self.config.providers.setdefault(provider_id, {})
-        entry["model"] = self.model_input.value or PROVIDERS_BY_ID.get(provider_id, {}).get("models", [""])[0]
+        entry["model"] = self.model_dropdown.value or PROVIDERS_BY_ID.get(provider_id, {}).get("models", [""])[0]
+        entry["fallback_model"] = self.fallback_dropdown.value or ""
         entry["api_key"] = self.key_input.value or ""
         self.config.fish_audio_api_key = self.fish_input.value or ""
         self.config.speak_replies = bool(self.speak_switch.value)
@@ -464,8 +823,25 @@ class JarvisApp:
         try:
             self.config.save()
             self.settings_status.value = "Configurações salvas."
+            # Remove o aviso de configuração assim que o app fica pronto.
+            for control in list(self.chat.controls):
+                if getattr(control, "data", None) == "setup-hint":
+                    self.chat.controls.remove(control)
         except Exception as exc:
             self.settings_status.value = f"Falha ao salvar: {exc}"
+        await self._update()
+
+    async def test_connection(self, event: ft.ControlEvent | None = None) -> None:
+        await self.save_settings(None)
+        self.settings_status.value = "Testando o modelo..."
+        await self._update()
+        try:
+            result = await asyncio.to_thread(test_connection, self.config.active())
+            self.settings_status.value = result
+        except LLMError as exc:
+            self.settings_status.value = str(exc)
+        except Exception as exc:
+            self.settings_status.value = f"Falha: {type(exc).__name__}: {exc}"
         await self._update()
 
     async def ask_permissions(self, event: ft.ControlEvent) -> None:
@@ -528,11 +904,12 @@ class JarvisApp:
 
         dialog = ft.AlertDialog(
             modal=True,
-            title=ft.Text(f"Jarvis {info.version}"),
-            content=ft.Text(notes, selectable=True),
+            bgcolor=theme.SURFACE,
+            title=ft.Text(f"Jarvis {info.version}", color=theme.CYAN, weight=ft.FontWeight.W_700),
+            content=ft.Text(notes, selectable=True, color=theme.TEXT_SOFT),
             actions=[
-                ft.TextButton("Abrir no GitHub", on_click=open_page),
-                ft.TextButton("Fechar", on_click=close),
+                self._secondary("Abrir no GitHub", Icons.OPEN_IN_NEW, open_page),
+                self._secondary("Fechar", Icons.CLOSE, close),
             ],
         )
         self.page.dialog = dialog
@@ -565,14 +942,26 @@ class JarvisApp:
             return
         await self.check_update()
 
+    def _show_view(self, key: str, index: int | None = None) -> None:
+        self.content.content = self._views[key]
+        if index is not None and getattr(self, "nav", None) is not None:
+            self.nav.selected_index = index
+        self.page.run_task(self._update)
+
+    async def _go_settings(self, event: ft.ControlEvent | None = None) -> None:
+        self._show_view("settings", 2)
+
     def build(self) -> None:
-        views = {"chat": self.chat_view, "files": self.files_view, "settings": self.settings_view}
+        self._views = {
+            "chat": self.chat_view,
+            "files": self.files_view,
+            "settings": self.settings_view,
+        }
         self.content = ft.Container(content=self.chat_view, expand=True)
 
         def navigate(event: ft.ControlEvent) -> None:
-            key = ["chat", "files", "settings"][event.control.selected_index]
-            self.content.content = views[key]
-            self.page.run_task(self._update)
+            index = event.control.selected_index
+            self._show_view(["chat", "files", "settings"][index], index)
 
         self.nav = ft.NavigationBar(
             destinations=[
@@ -581,10 +970,18 @@ class JarvisApp:
                 ft.NavigationBarDestination(icon=Icons.SETTINGS, label="Ajustes"),
             ],
             on_change=navigate,
+            selected_index=0,
+            bgcolor=theme.SIDEBAR,
+            indicator_color=theme.alpha(theme.CYAN, 0.14),
         )
         self.page.add(
-            ft.Column([self.content, self.nav], expand=True)
+            ft.Container(
+                content=ft.Column([self.content, self.nav], expand=True),
+                bgcolor=theme.BG,
+                expand=True,
+            )
         )
+        self.nucleo.start()
         self.page.run_task(self._check_updates_startup)
 
 
@@ -599,8 +996,8 @@ def main(page: ft.Page) -> None:
         except Exception:
             pass
         page.add(
-            ft.Text("Não foi possível iniciar o Jarvis", size=18, color=Colors.RED),
-            ft.Text(details[-1400:], size=11, selectable=True),
+            ft.Text("Não foi possível iniciar o Jarvis", size=18, color=theme.RED),
+            ft.Text(details[-1400:], size=11, selectable=True, color=theme.TEXT_SOFT),
         )
 
 

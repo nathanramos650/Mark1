@@ -22,20 +22,24 @@ copy /y "%~dp0jarvis_logo.png" "%STAGE%\assets\icon_android.png" >nul
 copy /y "%~dp0mobile_main.py" "%STAGE%\mobile_main.py" >nul
 robocopy "%~dp0jarvis" "%STAGE%\jarvis" /E /XD __pycache__ /XF *.pyc >nul
 robocopy "%~dp0jarvis_mobile" "%STAGE%\jarvis_mobile" /E /XD __pycache__ /XF *.pyc >nul
+python "%~dp0build_mobile_defaults.py" "%STAGE%\jarvis_mobile\defaults.py"
 
 (
   echo flet==0.28.3
   echo requests^>=2.31.0
 ) > "%STAGE%\requirements.txt"
 
-echo Gerando APK do Jarvis para Android...
+for /f "tokens=3 delims= " %%V in ('findstr /b "__version__" jarvis\version.py') do set "VER=%%~V"
+for /f "delims=" %%B in ('python -c "import time; print(int(time.time()))"') do set "BUILD=%%B"
+echo Gerando APK do Jarvis %VER% (build %BUILD%) para Android...
 flet build apk "%STAGE%" ^
   --module-name mobile_main ^
   --project JarvisMobile ^
   --product Jarvis ^
   --org com.jarvis ^
   --bundle-id com.jarvis.app ^
-  --build-version 1.0.0 ^
+  --build-version %VER% ^
+  --build-number %BUILD% ^
   --permissions camera microphone location photo_library ^
   --android-permissions android.permission.READ_EXTERNAL_STORAGE=True android.permission.WRITE_EXTERNAL_STORAGE=True ^
   --no-rich-output

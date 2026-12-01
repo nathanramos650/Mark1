@@ -43,9 +43,9 @@ PROVIDERS: list[dict[str, Any]] = [
         "kind": "anthropic",
         "base_url": "https://api.anthropic.com/v1",
         "models": [
-            "claude-sonnet-4-20250514",
-            "claude-3-7-sonnet-latest",
-            "claude-3-5-haiku-latest",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-5-5",
         ],
         "env": "ANTHROPIC_API_KEY",
         "key_url": "https://platform.claude.com/settings/keys",

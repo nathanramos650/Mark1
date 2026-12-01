@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import re
+import socket
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -12,7 +14,7 @@ from urllib.parse import quote_plus, urlparse
 import requests
 
 from .base import schema, tool
-from .files import _human_size, _safe_name, resolve_folder
+from .files import _ensure_writable, _human_size, _safe_name, resolve_folder
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -30,6 +32,32 @@ def _normalize_url(url: str) -> str:
         else:
             raw = "https://" + raw
     return raw
+
+
+def _ensure_public_host(url: str) -> None:
+    """Bloqueia endereços locais/da rede interna em read_webpage e download_file.
+
+    Uma página maliciosa podia instruir o assistente a ler serviços internos
+    (roteador, localhost, metadados de nuvem 169.254.x.x) e devolver o conteúdo.
+    open_url não passa por aqui: ele só abre no navegador do usuário.
+    """
+    host = urlparse(url).hostname or ""
+    if not host:
+        raise ValueError("URL sem endereço válido.")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return  # sem DNS agora: a própria requisição vai falhar com mensagem clara
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError(
+                f"Por segurança o Jarvis não acessa endereços locais/da rede interna ({host}). "
+                "Use open_url para abrir no navegador."
+            )
 
 
 @tool(
@@ -82,6 +110,34 @@ def web_search(query: str) -> dict:
     }
 
 
+_META_CHARSET = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)""", re.IGNORECASE)
+
+
+def _decode_page(data: bytes, declared: str | None) -> str:
+    """Decodifica a página sem corromper acentos.
+
+    requests assume ISO-8859-1 quando o site não declara charset, o que estraga páginas
+    brasileiras. Ordem: charset do cabeçalho (se não for o falso padrão) -> <meta charset>
+    -> UTF-8 -> cp1252. A detecção automática foi evitada de propósito: em textos curtos em
+    português ela escolhe codificações exóticas (cp1006, cp1250...) e troca os acentos.
+    """
+    candidates: list[str] = []
+    if declared and declared.lower() not in ("iso-8859-1", "latin-1"):
+        candidates.append(declared)
+    meta = _META_CHARSET.search(data[:4096])
+    if meta:
+        candidates.append(meta.group(1).decode("ascii", errors="ignore"))
+    for name in candidates:
+        try:
+            return data.decode(name)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
 def _html_to_text(raw: str) -> str:
     text = re.sub(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", raw)
     text = re.sub(r"(?s)<!--.*?-->", " ", text)
@@ -115,28 +171,33 @@ def read_webpage(url: str, max_chars: int = 8000) -> dict:
         return {"ok": False, "message": str(exc), "display": "URL inválida"}
 
     try:
-        response = requests.get(target, headers={"User-Agent": _UA}, timeout=20)
+        _ensure_public_host(target)
+    except ValueError as exc:
+        return {"ok": False, "message": str(exc), "display": "Endereço bloqueado"}
+
+    max_page_bytes = 5 * 1024 * 1024  # evita estourar a memória com páginas gigantes
+    try:
+        response = requests.get(target, headers={"User-Agent": _UA}, timeout=20, stream=True)
         response.raise_for_status()
+        content_type = response.headers.get("Content-Type", "")
+        if "html" not in content_type and "text" not in content_type:
+            response.close()  # recusa antes de baixar o corpo
+            return {
+                "ok": False,
+                "message": f"O link não é uma página de texto ({content_type}).",
+                "display": "Conteúdo não textual",
+            }
+        body = bytearray()
+        for chunk in response.iter_content(chunk_size=64 * 1024):
+            body.extend(chunk)
+            if len(body) >= max_page_bytes:
+                break
+        response.close()
+        page_bytes = bytes(body)
     except Exception as exc:
         return {"ok": False, "message": f"Não consegui acessar a página: {exc}", "display": "Falha ao acessar site"}
 
-    content_type = response.headers.get("Content-Type", "")
-    if "html" not in content_type and "text" not in content_type:
-        return {
-            "ok": False,
-            "message": f"O link não é uma página de texto ({content_type}).",
-            "display": "Conteúdo não textual",
-        }
-
-    # requests assume ISO-8859-1 quando o site não declara charset; isso
-    # corrompe acentos em páginas brasileiras. Usa apparent_encoding como fallback.
-    encoding = response.encoding
-    if not encoding or encoding.lower() in ("iso-8859-1", "latin-1"):
-        encoding = response.apparent_encoding or "utf-8"
-    try:
-        raw = response.content.decode(encoding, errors="replace")
-    except (LookupError, TypeError):
-        raw = response.content.decode("utf-8", errors="replace")
+    raw = _decode_page(page_bytes, response.encoding)
     text = _html_to_text(raw)
     limit = max(1000, min(int(max_chars or 8000), 30000))
     truncated = len(text) > limit
@@ -173,7 +234,12 @@ def download_file(url: str, filename: str = "", folder: str = "downloads") -> di
     except ValueError as exc:
         return {"ok": False, "message": str(exc), "display": "URL inválida"}
 
-    destination = resolve_folder(folder)
+    try:
+        _ensure_public_host(target)
+        destination = resolve_folder(folder)
+        _ensure_writable(destination)  # antes não era checado: dava para baixar para a pasta Inicializar
+    except (ValueError, PermissionError) as exc:
+        return {"ok": False, "message": str(exc), "display": "Download bloqueado"}
     destination.mkdir(parents=True, exist_ok=True)
     name = _safe_name(filename) if filename.strip() else ""
     if not name:

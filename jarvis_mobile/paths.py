@@ -48,8 +48,30 @@ def external_root() -> Path:
 
 
 def private_root() -> Path:
-    """Pasta privada do app (sempre gravável, não aparece na Galeria)."""
-    return Path.home() / "Jarvis"
+    """Pasta privada do app (sempre gravável, não aparece na Galeria).
+
+    no Android ``Path.home()`` costuma ser ``/`` (não gravável). Escolhe a
+    primeira candidata gravável para voz, lixeira, memória e updates.
+    """
+    candidates: list[Path] = []
+    for name in ("ANDROID_APP_PATH", "APPDATA", "HOME"):
+        value = os.getenv(name)
+        if value:
+            candidates.append(Path(value) / "Jarvis")
+    candidates += [
+        Path("/data/user/0/com.jarvis.app/files/Jarvis"),
+        Path.home() / "Jarvis",
+    ]
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return candidate
+        except OSError:
+            continue
+    return candidates[-1]
 
 
 def data_dir() -> Path:

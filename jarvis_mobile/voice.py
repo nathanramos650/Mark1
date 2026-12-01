@@ -97,28 +97,51 @@ def synthesize(text: str, config: Config | None = None) -> Path | None:
 
 
 def transcribe(audio_path: str | Path, config: Config | None = None) -> str:
-    """Transcreve o áudio gravado usando a API OpenAI-compatible configurada."""
+    """Transcreve o áudio em provedores compatíveis com /audio/transcriptions.
+
+    OpenRouter e outros agregadores normalmente não fazem STT. Quando o provedor
+    ativo não suporta, tenta OpenAI e Groq se houver chave salva no app.
+    """
     path = Path(audio_path)
     if not path.exists():
         return ""
+
     cfg = config or Config.load()
-    provider = cfg.active()
-    base = (provider.get("base_url") or "").rstrip("/")
-    key = provider.get("api_key") or ""
-    if provider.get("kind") != "openai" or not base or not key:
-        return ""
-    try:
-        with path.open("rb") as handle:
-            response = requests.post(
-                base + "/audio/transcriptions",
-                headers={"Authorization": f"Bearer {key}"},
-                files={"file": (path.name, handle, "audio/m4a")},
-                data={"model": "whisper-1", "language": "pt"},
-                timeout=60,
-            )
-        response.raise_for_status()
-        data = response.json()
-        return str(data.get("text") or "").strip()
-    except Exception as exc:
-        logging.warning("Transcrição falhou: %s", type(exc).__name__)
-        return ""
+    candidates: list[tuple[str, str, str]] = []
+    active = cfg.active()
+    if active.get("kind") == "openai" and active.get("base_url") and active.get("api_key"):
+        candidates.append(
+            ((active.get("base_url") or "").rstrip("/"), active["api_key"], active.get("model") or "whisper-1")
+        )
+    for provider_id, base in (
+        ("openai", "https://api.openai.com/v1"),
+        ("groq", "https://api.groq.com/openai/v1"),
+    ):
+        entry = cfg.providers.get(provider_id) or {}
+        key = (entry.get("api_key") or "").strip()
+        if key:
+            candidates.append((base, key, "whisper-1"))
+
+    seen: set[str] = set()
+    for base, key, model in candidates:
+        if base in seen:
+            continue
+        seen.add(base)
+        try:
+            with path.open("rb") as handle:
+                response = requests.post(
+                    base + "/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {key}"},
+                    files={"file": (path.name, handle, "audio/m4a")},
+                    data={"model": model, "language": "pt"},
+                    timeout=60,
+                )
+            if response.status_code >= 400:
+                logging.warning("STT em %s falhou: HTTP %s", base, response.status_code)
+                continue
+            text = str((response.json() or {}).get("text") or "").strip()
+            if text:
+                return text
+        except Exception as exc:
+            logging.warning("STT em %s falhou: %s", base, type(exc).__name__)
+    return ""

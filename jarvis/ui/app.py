@@ -120,7 +120,17 @@ class JarvisApp:
         self._chips: dict[str, list[ToolChip]] = {}
         self._dialog: ft.AlertDialog | None = None
         self._cancel_event: threading.Event | None = None
-        self.hologram = HologramRenderer(720, 12)
+        # Uma única tarefa (_pump) envia as atualizações ao Flet. Antes o holograma
+        # e a fila de eventos chamavam page.update() ao mesmo tempo e disputavam
+        # o lock interno do Flet; a resposta final ficava presa na tela.
+        self._ui_dirty_controls: dict[int, ft.Control] = {}
+        self._ui_dirty_page = False
+        self._ui_last_flush = 0.0
+        self._ui_fail_logged = 0.0
+        self._request_started: float | None = None
+        # 560 px a 8 fps derruba o PNG grande de ~410 KB para ~250 KB e o
+        # tráfego pelo socket local de ~8 MB/s para ~2,5 MB/s.
+        self.hologram = HologramRenderer(560, 8)
         self.page.on_close = lambda e: self.hologram.stop()
 
         self._setup_page()
@@ -138,6 +148,19 @@ class JarvisApp:
         self.page.run_task(self._pump_hologram)
         self.page.run_task(self._check_updates_startup)
 
+    def _request_ui_update(self, *controls: ft.Control) -> None:
+        """Agenda uma atualização; quem envia é _pump, no máximo a cada 0,12 s.
+
+        page.update() é síncrono no Flet e espera o cliente confirmar. Com o
+        holograma e a fila de eventos atualizando ao mesmo tempo, a resposta
+        final podia ficar presa e a tela permanecia em "Pensando...".
+        """
+        if controls:
+            for control in controls:
+                self._ui_dirty_controls[id(control)] = control
+        else:
+            self._ui_dirty_page = True
+
     async def _check_updates_startup(self) -> None:
         """Avisa se houver versão nova (repositório privado usa token)."""
         config = self.config
@@ -152,20 +175,35 @@ class JarvisApp:
             pass
 
     async def _pump_hologram(self) -> None:
-        """Entrega os quadros do núcleo para as imagens do Flet."""
+        """Entrega os quadros do núcleo para as imagens do Flet.
+
+        Só reenvia quando há quadro NOVO e atualiza apenas as duas imagens (antes era
+        page.update() da tela inteira ~14x por segundo, mesmo sem nada mudar).
+        """
+        last_id = -1
         try:
             while True:
+                try:
+                    minimized = bool(self.page.window.minimized)
+                except Exception:
+                    minimized = False
+                if minimized:
+                    self.hologram.pause()
+                    await asyncio.sleep(0.5)
+                    continue
+                self.hologram.resume()
+
+                frame_id = self.hologram.frame_id
                 frame = self.hologram.frame
                 small = self.hologram.frame_small
-                if frame:
+                if frame and frame_id != last_id:
+                    last_id = frame_id
                     self.holo_big.src_base64 = base64.b64encode(frame).decode("ascii")
                     if small:
                         self.holo_small.src_base64 = base64.b64encode(small).decode("ascii")
-                    try:
-                        self.page.update()
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.07)
+                    # Não chama update() direto: _pump agrupa e envia tudo de uma vez.
+                    self._request_ui_update(self.holo_big, self.holo_small)
+                await asyncio.sleep(0.12)
         except asyncio.CancelledError:
             return
 
@@ -679,20 +717,14 @@ class JarvisApp:
                 color=theme.alpha(theme.CYAN, 0.2 if focused else 0.08),
             )
         ]
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
 
     def _chip_hover(self, e: ft.ControlEvent) -> None:
         hovered = str(getattr(e, "data", "")).lower() == "true"
         tile = e.control
         tile.bgcolor = theme.alpha(theme.CYAN, 0.1) if hovered else theme.alpha(theme.SURFACE, 0.7)
         tile.border = ft.border.all(1, theme.alpha(theme.CYAN, 0.55 if hovered else 0.18))
-        try:
-            tile.update()
-        except Exception:
-            pass
+        self._request_ui_update(tile)
 
     def _set_core_mode(self, mode: str) -> None:
         """Sincroniza o núcleo pygame e o status do painel lateral."""
@@ -703,10 +735,7 @@ class JarvisApp:
         }
         self.hologram.set_state(mode)
         self.core_status.value = labels.get(mode, "REPOUSO")
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
 
     async def _feed_hologram(self, text: str) -> None:
         """Simula o fluxo de tokens para pulsar o núcleo durante a resposta."""
@@ -743,10 +772,7 @@ class JarvisApp:
         model = provider.get("model") or "sem modelo"
         self.header_model.value = f"{provider.get('name', '—')} · {model}"
         self.header_dot.bgcolor = theme.GREEN if self.config.is_ready() else theme.RED
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
 
     def _set_busy_ui(self) -> None:
         self.input_field.disabled = self.busy
@@ -756,10 +782,7 @@ class JarvisApp:
         self.stop_btn.visible = self.busy
         self.stop_btn.disabled = False
         self._update_regenerate()
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
 
     def _update_regenerate(self) -> None:
         display = self.current.get("display") or []
@@ -789,10 +812,7 @@ class JarvisApp:
         self._cancel_event.set()
         self.stop_btn.disabled = True
         self.status_text.value = "Cancelando..."
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
 
     def _regenerate(self) -> None:
         if self.busy:
@@ -1077,10 +1097,7 @@ class JarvisApp:
                 chip = ToolChip(entry.get("label", "ferramenta"), "", self._width(0.9, 260, 410))
                 chip.finish(bool(entry.get("ok", True)), entry.get("summary", ""))
                 self.chat_list.controls.append(chip.container)
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
 
     def _refresh_history(self) -> None:
         self.history_list.controls.clear()
@@ -1122,10 +1139,7 @@ class JarvisApp:
                 ),
             )
             self.history_list.controls.append(tile)
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
 
     # ------------------------------------------------------------------
     # Ações
@@ -1174,10 +1188,7 @@ class JarvisApp:
 
     def _show_chat(self) -> None:
         self.body_holder.content = self.chat_page
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
 
     def _open_settings(self, first_run: bool = False) -> None:
         self.settings_view = SettingsView(
@@ -1189,10 +1200,7 @@ class JarvisApp:
             on_preferences_saved=self._on_preferences_saved,
         )
         self.body_holder.content = self.settings_view.root
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
         if first_run and not self.config.is_ready():
             self.toast("Cole sua API key (ou use o Ollama local) e clique em Salvar e usar.")
 
@@ -1253,12 +1261,28 @@ class JarvisApp:
         self.status_text.value = "Pensando..."
         self._save_sessions()
         self._refresh_history()
-        try:
-            self.page.update()
-        except Exception:
-            pass
+        self._request_ui_update()
+        self._request_started = time.monotonic()
+        self.page.run_task(self._watchdog)
 
         threading.Thread(target=self._run_agent, args=(text,), daemon=True).start()
+
+    async def _watchdog(self) -> None:
+        """Depois de 45 s sem resposta, mostra que ainda está aguardando."""
+        started = self._request_started
+        if started is None:
+            return
+        while self.busy and self._request_started == started:
+            await asyncio.sleep(1)
+            if not self.busy or self._request_started != started:
+                return
+            elapsed = int(time.monotonic() - started)
+            if elapsed >= 45:
+                self.status_text.value = (
+                    f"Ainda aguardando... {elapsed}s (cancelar para interromper)"
+                )
+                self.spinner.visible = True
+                self._request_ui_update()
 
     def _run_agent(self, text: str) -> None:
         cancel_event = self._cancel_event
@@ -1299,9 +1323,9 @@ class JarvisApp:
     # Fila de eventos (thread do agente -> interface)
     # ------------------------------------------------------------------
     async def _pump(self) -> None:
+        """Processa eventos e é a ÚNICA tarefa que envia updates ao Flet."""
         try:
             while True:
-                changed = False
                 while True:
                     try:
                         kind, payload = self.events.get_nowait()
@@ -1309,15 +1333,29 @@ class JarvisApp:
                         break
                     try:
                         self._handle_event(kind, payload)
-                        changed = True
                     except Exception:
                         logging.exception("Erro ao processar evento %s", kind)
-                if changed:
+
+                now = time.monotonic()
+                if (
+                    self._ui_dirty_page or self._ui_dirty_controls
+                ) and now - self._ui_last_flush >= 0.12:
+                    self._ui_last_flush = now
+                    full = self._ui_dirty_page
+                    targets = list(self._ui_dirty_controls.values())
+                    self._ui_dirty_page = False
+                    self._ui_dirty_controls.clear()
                     try:
-                        self.page.update()
+                        if full:
+                            self.page.update()
+                        elif targets:
+                            self.page.update(*targets)
                     except Exception:
-                        pass
-                await asyncio.sleep(0.06)
+                        # Não repete o log a cada quadro se o cliente desconectou.
+                        if now - self._ui_fail_logged > 10:
+                            self._ui_fail_logged = now
+                            logging.warning("Falha ao atualizar a interface", exc_info=True)
+                await asyncio.sleep(0.05)
         except asyncio.CancelledError:
             return
 
@@ -1354,6 +1392,9 @@ class JarvisApp:
             self._finish(payload.get("text", ""))
         elif kind == "error":
             self._fail(payload.get("text", "Erro desconhecido."))
+        # status/tool_start/tool_end só mudam controles; sem isso o evento
+        # processado nunca chegava à tela (o update agora é feito só por _pump).
+        self._request_ui_update()
 
     def _cancelled(self) -> None:
         """Limpa o estado visual quando o usuário interrompe uma tarefa."""
@@ -1362,6 +1403,7 @@ class JarvisApp:
                 pending.pop().finish(False, "cancelada")
         self._chips.clear()
         self.busy = False
+        self._request_started = None
         self._cancel_event = None
         self.spinner.visible = False
         self.status_text.value = ""
@@ -1374,6 +1416,7 @@ class JarvisApp:
         self.current.setdefault("display", []).append({"role": "assistant", "text": text})
         self.chat_list.controls.append(self._assistant_row(text))
         self.busy = False
+        self._request_started = None
         self.spinner.visible = False
         self.status_text.value = ""
         self._set_busy_ui()
@@ -1382,11 +1425,20 @@ class JarvisApp:
         self.page.run_task(self._respond_then_idle)
         self._touch_session()
         if self.config.speak_replies:
-            speak(text, self.config.voice_language, self.config)
+            # speak() faz rede (Fish Audio) e bloqueava o event loop antes do
+            # page.update() da resposta, deixando a tela em "Pensando...".
+            self.page.run_task(self._speak_async, text)
+
+    async def _speak_async(self, text: str) -> None:
+        try:
+            await asyncio.to_thread(speak, text, self.config.voice_language, self.config)
+        except Exception:
+            logging.warning("Falha ao falar a resposta", exc_info=True)
 
     def _fail(self, text: str) -> None:
         self.chat_list.controls.append(self._error_row(text))
         self.busy = False
+        self._request_started = None
         self.spinner.visible = False
         self.status_text.value = ""
         self._set_busy_ui()

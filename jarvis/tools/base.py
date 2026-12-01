@@ -193,7 +193,9 @@ def execute_tool(
         # um "argumento faltando" confuso; agora o erro diz o que aconteceu.
         return _error(
             f"Os argumentos de {name} chegaram como JSON inválido. "
-            "Chame a ferramenta de novo com um objeto JSON completo e válido."
+            "Provavelmente o conteúdo era grande demais e foi cortado pelo limite de resposta do modelo. "
+            "Divida em partes menores (para arquivos: write_file com append=true em vários passos) "
+            "e chame a ferramenta de novo com um objeto JSON completo e válido."
         )
 
     properties = tool_def.parameters.get("properties")
