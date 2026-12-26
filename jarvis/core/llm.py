@@ -79,18 +79,71 @@ def _parse_arguments(raw: Any) -> dict[str, Any]:
         return {"_raw": str(raw)}
 
 
+def _wait_seconds(response: requests.Response) -> float | None:
+    """Quanto falta para o limite liberar, segundo os cabeçalhos (None = não informado)."""
+    headers = getattr(response, "headers", None) or {}
+    retry_after = headers.get("Retry-After")
+    try:
+        if retry_after is not None:
+            return max(float(retry_after), 0.0)
+    except (TypeError, ValueError):
+        pass
+    reset = headers.get("X-RateLimit-Reset")  # OpenRouter: milissegundos desde 1970
+    try:
+        if reset is not None:
+            return max(float(reset) / 1000.0 - time.time(), 0.0)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _friendly_wait(seconds: float) -> str:
+    if seconds < 90:
+        return f"{int(seconds) + 1} segundos"
+    if seconds < 5400:
+        return f"{int(seconds // 60) + 1} minutos"
+    return f"{seconds / 3600:.1f} horas"
+
+
 def _error_text(response: requests.Response) -> str:
+    status = response.status_code
     try:
         data = response.json()
     except Exception:
-        return f"HTTP {response.status_code}: {response.text[:400]}"
+        return f"HTTP {status}: {response.text[:400]}"
     error = data.get("error") if isinstance(data, dict) else None
     if isinstance(error, dict):
         message = error.get("message") or json.dumps(error, ensure_ascii=False)
-        return f"HTTP {response.status_code}: {message}"
-    if isinstance(error, str):
-        return f"HTTP {response.status_code}: {error}"
-    return f"HTTP {response.status_code}: {str(data)[:400]}"
+        text = f"HTTP {status}: {message}"
+        # OpenRouter esconde o motivo real em metadata (quem bloqueou e por quê). Antes o app
+        # mostrava só "Provider returned error" e não dava para saber a causa do 429.
+        metadata = error.get("metadata") if isinstance(error.get("metadata"), dict) else {}
+        extras = []
+        if metadata.get("provider_name"):
+            extras.append(f"provedor: {metadata['provider_name']}")
+        raw = metadata.get("raw")
+        if raw:
+            extras.append(str(raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False))[:300])
+        if metadata.get("reason"):
+            extras.append(f"motivo: {metadata['reason']}")
+        if extras:
+            text += " [" + " | ".join(extras) + "]"
+    elif isinstance(error, str):
+        text = f"HTTP {status}: {error}"
+    else:
+        text = f"HTTP {status}: {str(data)[:400]}"
+
+    if status == 429:
+        wait = _wait_seconds(response)
+        if wait is not None:
+            text += f" — libera em ~{_friendly_wait(wait)}."
+        if "openrouter" in str(getattr(response, "url", "")).lower():
+            text += (
+                " Dica: modelos terminados em ':free' têm limite de 20 pedidos/min e 50/dia "
+                "(1000/dia com US$ 10 em créditos). Veja o motivo no texto acima: se citar um provedor, "
+                "o limite é dele; troque de modelo ou espere."
+            )
+    return text
 
 
 def _retry_delay(response: requests.Response, attempt: int) -> float:
@@ -126,6 +179,10 @@ def _post(url: str, payload: dict, headers: dict, timeout: int = 180) -> dict:
 
         last_error = _error_text(response)
         if response.status_code in (429, 500, 502, 503, 504, 529) and attempt < attempts - 1:
+            wait = _wait_seconds(response) if response.status_code == 429 else None
+            if wait is not None and wait > 20:
+                # Limite por minuto/dia: tentar de novo em segundos só gasta mais uma requisição.
+                raise LLMError(last_error)
             time.sleep(_retry_delay(response, attempt))
             continue
         raise LLMError(last_error)
