@@ -24,7 +24,10 @@ Versão Flet do Jarvis com ferramentas nativas do celular. O código-fonte fica 
 - **Arquivos**: listar, buscar (ignora acentos), criar pastas, ler, escrever, mover e
   excluir para a lixeira do Jarvis. Pastas: `downloads`, `documentos`, `imagens`,
   `musicas`, `videos` e `app` (espaço privado).
-- **Apps**: abrir WhatsApp, YouTube, câmera, Maps, Gmail, Chrome, loja etc.
+- **Apps**: abrir WhatsApp, YouTube, Maps, Gmail, Chrome, loja etc. por links que o Android
+  entrega ao app instalado. Em **Ajustes > Apps que o Jarvis pode abrir** você escolhe quais
+  apps o assistente tem permissão para abrir (botões "Todos" / "Nenhum" e uma chave por app).
+  Apps desmarcados são bloqueados e o Jarvis avisa em vez de fingir que abriu.
 - **Internet**: pesquisar (resultados em texto), ler páginas, abrir links, baixar arquivos.
 - **Câmera/fotos**: botão da câmera abre o app de foto; botão de galeria anexa a imagem.
 - **Localização** e **lembretes** (timer).
@@ -58,10 +61,10 @@ O script monta uma pasta temporária (`build\mobile_app`) com um `requirements.t
 do celular — sem `flet-desktop`, `pygame`, `psutil` etc., que não existem para Android —
 e depois copia o APK para **`build\apk\JarvisMobile.apk`**.
 
-**APK já gerado neste projeto:** `build\apk\JarvisMobile.apk` (~81 MB, pacote
-`com.jarvis.app`, versão `1.0.1`, versionCode gerado do timestamp — isso permite
-instalar por cima da versão anterior). O script usa a versão de `jarvis/version.py`
-e um `--build-number` novo a cada build.
+O APK sai em `build\apk\JarvisMobile.apk` (pacote `com.jarvis.app`, versão lida de
+`jarvis/version.py`, atualmente `1.0.2`). Tanto o script local quanto o GitHub usam
+`--build-number` com o timestamp em segundos, para o Android aceitar instalar por cima
+da versão anterior sem reclamar de downgrade.
 
 Copie o APK para o celular e instale (é preciso permitir “instalar apps desconhecidos”)
 ou use `adb install build\apk\JarvisMobile.apk`.
@@ -88,6 +91,18 @@ Abra **Ajustes** no app e informe:
 - **Falar respostas**: liga a voz nas respostas.
 - **Voz por microfone**: a transcrição usa o provedor ativo quando compatível e,
   se falhar, tenta OpenAI/Groq (quando há chave salva). Sem nenhum desses, use o teclado.
+- **Apps que o Jarvis pode abrir**: marque/desmarque os apps liberados para o assistente e
+  toque em **Salvar**.
+
+## Atualizando um APK já instalado
+
+O app baixa o APK novo em `Download/JarvisMobile.apk` e mostra o passo a passo: abra o app
+**Arquivos**, toque no APK e confirme a instalação (o Android não permite instalar a partir
+da pasta privada do app). Se o botão não responder na versão antiga, baixe o APK da release
+do GitHub e instale manualmente uma vez.
+
+Em caso de erro, o app registra o que aconteceu em `JarvisMobile/Jarvis/jarvis_mobile.log`
+(e `erro_inicializacao.txt` se falhar ao abrir). A tela Ajustes mostra a versão instalada.
 
 ## Testes
 

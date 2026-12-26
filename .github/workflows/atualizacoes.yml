@@ -65,6 +65,7 @@ jobs:
           printf 'flet==0.28.3\nrequests>=2.31.0\n' > build/mobile_app/requirements.txt
       - name: Gerar APK
         run: |
+          BUILD_NUMBER=$(date +%s)
           flet build apk build/mobile_app \
             --module-name mobile_main \
             --project JarvisMobile \
@@ -72,8 +73,10 @@ jobs:
             --org com.jarvis \
             --bundle-id com.jarvis.app \
             --build-version ${{ steps.ver.outputs.version }} \
-            --build-number ${{ github.run_number }} \
-            --permissions camera microphone location photo_library
+            --build-number "$BUILD_NUMBER" \
+            --permissions camera microphone location photo_library \
+            --android-permissions android.permission.READ_EXTERNAL_STORAGE=True android.permission.WRITE_EXTERNAL_STORAGE=True \
+            --no-rich-output
       - uses: actions/upload-artifact@v4
         with:
           name: JarvisMobile

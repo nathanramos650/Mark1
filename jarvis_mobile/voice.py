@@ -96,6 +96,46 @@ def synthesize(text: str, config: Config | None = None) -> Path | None:
     return path
 
 
+def _transcription_model(provider: dict) -> str:
+    """Groq não tem 'whisper-1'; OpenAI usa 'whisper-1'."""
+    base = (provider.get("base_url") or "").lower()
+    if "groq" in base:
+        return "whisper-large-v3-turbo"  # o Groq não tem "whisper-1"
+    return "whisper-1"
+
+
+def _stt_candidates(cfg: Config) -> list[tuple[str, str, str]]:
+    """Provedores com chave que realmente oferecem /audio/transcriptions (OpenAI e Groq)."""
+    candidates: list[tuple[str, str, str]] = []
+    active = cfg.active()
+    base = (active.get("base_url") or "").rstrip("/")
+    key = (active.get("api_key") or "").strip()
+    lowered = base.lower()
+    if active.get("kind") == "openai" and key and ("openai.com" in lowered or "groq" in lowered):
+        candidates.append((base, key, _transcription_model(active)))
+    for provider_id, stt_base in (
+        ("openai", "https://api.openai.com/v1"),
+        ("groq", "https://api.groq.com/openai/v1"),
+    ):
+        entry = cfg.providers.get(provider_id) or {}
+        saved_key = (entry.get("api_key") or "").strip()
+        if saved_key:
+            candidates.append((stt_base, saved_key, _transcription_model({"base_url": stt_base})))
+    seen: set[str] = set()
+    unique: list[tuple[str, str, str]] = []
+    for item in candidates:
+        if item[0] not in seen:
+            seen.add(item[0])
+            unique.append(item)
+    return unique
+
+
+def transcription_supported(config: Config | None = None) -> bool:
+    """Só OpenAI e Groq (com chave configurada) fazem transcrição de voz."""
+    cfg = config or Config.load()
+    return bool(_stt_candidates(cfg))
+
+
 def transcribe(audio_path: str | Path, config: Config | None = None) -> str:
     """Transcreve o áudio em provedores compatíveis com /audio/transcriptions.
 
@@ -107,26 +147,9 @@ def transcribe(audio_path: str | Path, config: Config | None = None) -> str:
         return ""
 
     cfg = config or Config.load()
-    candidates: list[tuple[str, str, str]] = []
-    active = cfg.active()
-    if active.get("kind") == "openai" and active.get("base_url") and active.get("api_key"):
-        candidates.append(
-            ((active.get("base_url") or "").rstrip("/"), active["api_key"], active.get("model") or "whisper-1")
-        )
-    for provider_id, base in (
-        ("openai", "https://api.openai.com/v1"),
-        ("groq", "https://api.groq.com/openai/v1"),
-    ):
-        entry = cfg.providers.get(provider_id) or {}
-        key = (entry.get("api_key") or "").strip()
-        if key:
-            candidates.append((base, key, "whisper-1"))
+    candidates = _stt_candidates(cfg)
 
-    seen: set[str] = set()
     for base, key, model in candidates:
-        if base in seen:
-            continue
-        seen.add(base)
         try:
             with path.open("rb") as handle:
                 response = requests.post(

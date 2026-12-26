@@ -21,13 +21,15 @@ from jarvis.core.sessions import load_sessions, new_session, save_sessions, titl
 
 from . import paths
 from .nucleo import create_nucleo
+from .policy import known_apps
 from .prompt import system_prompt
 from .runtime import runtime
 from .tools import MobileToolkit, register_camera_path
-from .voice import synthesize, transcribe
+from .voice import synthesize, transcribe, transcription_supported
 
 Icons = ft.Icons
 Colors = ft.Colors
+logger = logging.getLogger(__name__)
 
 # Modelos para tentar automaticamente quando o principal devolve HTTP 429.
 _FALLBACK_SUGGESTIONS = (
@@ -144,7 +146,14 @@ class JarvisApp:
         try:
             if self.geolocator is None:
                 self.geolocator = ft.Geolocator()
-                self.page.overlay.append(self.geolocator)
+                self._attach(self.geolocator)  # sem isso o controle não existia no cliente
+                runtime.geolocator = self.geolocator
+            request = getattr(self.geolocator, "request_permission", None)
+            if request is not None:
+                try:
+                    request()
+                except Exception:
+                    logger.info("Permissão de localização não concedida", exc_info=True)
             position = self.geolocator.get_current_position()
             return {
                 "latitude": getattr(position, "latitude", None),
@@ -152,13 +161,19 @@ class JarvisApp:
                 "accuracy": getattr(position, "accuracy", None),
             }
         except Exception:
+            logger.warning("Falha ao obter localização", exc_info=True)
             return None
 
     def _launch(self, url: str) -> bool:
         try:
-            self.page.launch_url(url)
+            # No Flet 0.28.3, page.launch_url() sem web_window_name="_blank" usa
+            # LaunchMode.platformDefault e abre http(s) no navegador INTERNO do app,
+            # em vez de entregar o link ao app nativo (WhatsApp, YouTube, Maps...).
+            # "_blank" força LaunchMode.externalApplication no Android.
+            self.page.launch_url(url, web_window_name="_blank")
             return True
         except Exception:
+            logger.warning("Falha ao abrir %s", url, exc_info=True)
             return False
 
     def notify(self, message: str) -> None:
@@ -429,7 +444,7 @@ class JarvisApp:
             self.chat.controls.append(
                 self._chip(f"Erro: {type(exc).__name__}: {exc}", ok=False)
             )
-            logging.warning("Falha no agente mobile", exc_info=True)
+            logger.warning("Falha no agente mobile", exc_info=True)
         finally:
             self.status.value = ""
             self.progress.visible = False
@@ -454,15 +469,32 @@ class JarvisApp:
         try:
             self.page.run_task(apply)
         except Exception:
-            pass
+            logger.debug("Falha ao agendar atualização de evento", exc_info=True)
 
     async def _update(self) -> None:
-        # update_async() foi removido no Flet 0.28: chamava um método inexistente
-        # e engolia o erro, então nada da interface mobile era atualizado.
+        # No Flet 0.28 não existe mais page.update_async(): a API é unificada em page.update().
+        # O código antigo lançava AttributeError, engolido pelo except, e a tela NUNCA atualizava
+        # (mensagens, status, botões). Agora o erro, se houver, vai para o log.
         try:
             self.page.update()
         except Exception:
-            logging.debug("Falha ao atualizar a interface mobile", exc_info=True)
+            logger.warning("Falha ao atualizar a tela", exc_info=True)
+
+    async def _invoke(self, control: Any, method: str, *args: Any, **kwargs: Any) -> Any:
+        """Chama método de controle que espera resposta, sem travar o loop da interface.
+
+        Usa a versão *_async quando o Flet oferece; senão roda a versão síncrona em thread.
+        Chamar a síncrona direto dentro de um handler async bloqueia o loop e dá timeout.
+        """
+        method_async = getattr(control, f"{method}_async", None)
+        if method_async is not None:
+            return await method_async(*args, **kwargs)
+        return await asyncio.to_thread(getattr(control, method), *args, **kwargs)
+
+    def _attach(self, control: Any) -> None:
+        """Adiciona um controle invisível à página e envia ao cliente ANTES de usá-lo."""
+        self.page.overlay.append(control)
+        self.page.update()
 
     async def clear_chat(self, event: ft.ControlEvent) -> None:
         self.history.clear()
@@ -479,12 +511,18 @@ class JarvisApp:
         if not self.recording:
             if self.recorder is None:
                 self.recorder = ft.AudioRecorder(on_state_changed=self._on_recorder_state)
-                self.page.overlay.append(self.recorder)
+                self._attach(self.recorder)  # precisa existir no cliente antes de gravar
                 runtime.recorder = self.recorder
-            target = paths.voice_dir() / f"entrada_{int(asyncio.get_event_loop().time() * 1000)}.m4a"
+            target = paths.voice_dir() / f"entrada_{int(asyncio.get_running_loop().time() * 1000)}.m4a"
             try:
-                started = self.recorder.start_recording(output_path=str(target))
+                allowed = await self._invoke(self.recorder, "has_permission")
+                if allowed is False:
+                    self.status.value = "Permita o Microfone em Ajustes > Permissões."
+                    await self._update()
+                    return
+                started = await self._invoke(self.recorder, "start_recording", output_path=str(target))
             except Exception:
+                logger.warning("Falha ao iniciar gravação", exc_info=True)
                 started = False
             if started:
                 self.recording = True
@@ -498,13 +536,17 @@ class JarvisApp:
 
         path = None
         try:
-            path = self.recorder.stop_recording()
+            path = await self._invoke(self.recorder, "stop_recording")
         except Exception:
-            pass
+            logger.warning("Falha ao parar gravação", exc_info=True)
         self.recording = False
         self.mic_button.icon = Icons.MIC
         self.status.value = "Transcrevendo..."
         await self._update()
+        if path and not transcription_supported(self.config):
+            self.status.value = "Transcrição de voz precisa de OpenAI ou Groq com chave configurada."
+            await self._update()
+            return
         if path:
             text = await asyncio.to_thread(transcribe, path, self.config)
             if text:
@@ -531,13 +573,17 @@ class JarvisApp:
 
         if self.audio is None:
             self.audio = ft.Audio(autoplay=False, volume=1.0)
-            self.page.overlay.append(self.audio)
             runtime.audio = self.audio
 
         async def play() -> None:
-            self.audio.src = str(path)
-            await self._update()
-            self.audio.play()
+            try:
+                if self.audio not in self.page.overlay:
+                    self._attach(self.audio)
+                self.audio.src = str(path)
+                await self._update()
+                self.audio.play()
+            except Exception:
+                logger.warning("Falha ao tocar a resposta", exc_info=True)
         try:
             self.page.run_task(play)
         except Exception:
@@ -649,6 +695,50 @@ class JarvisApp:
     # ------------------------------------------------------------------
     # Configurações
     # ------------------------------------------------------------------
+    def _build_allowed_apps(self) -> ft.ExpansionTile:
+        """Seleção de quais apps o assistente tem permissão para abrir."""
+        allowed = getattr(self.config, "mobile_allowed_apps", None)
+        tokens = {paths._normalize(item) for item in (allowed or []) if isinstance(item, str)}
+        self.app_switches: dict[str, ft.Switch] = {}
+        rows: list[ft.Control] = [
+            ft.Row(
+                [
+                    self._secondary("Todos", on_click=self._select_all_apps),
+                    self._secondary("Nenhum", on_click=self._select_no_apps),
+                ]
+            )
+        ]
+        for package, label in known_apps():
+            checked = allowed is None or paths._normalize(package) in tokens or paths._normalize(label) in tokens
+            switch = ft.Switch(
+                label=label, value=checked,
+                active_color=theme.ACCENT, active_track_color=theme.SURFACE_2,
+            )
+            self.app_switches[package] = switch
+            rows.append(switch)
+        return ft.ExpansionTile(
+            title=ft.Text(
+                "Apps que o Jarvis pode abrir", size=14,
+                weight=ft.FontWeight.W_600, color=theme.CYAN,
+            ),
+            subtitle=ft.Text(
+                "Desmarque os apps que o assistente não deve abrir.", size=11, color=theme.DIM,
+            ),
+            controls=[ft.Column(rows, spacing=2)],
+            tile_padding=ft.padding.symmetric(horizontal=8, vertical=4),
+            controls_padding=ft.padding.symmetric(horizontal=8),
+        )
+
+    def _select_all_apps(self, event: ft.ControlEvent | None = None) -> None:
+        for switch in self.app_switches.values():
+            switch.value = True
+        self.page.run_task(self._update)
+
+    def _select_no_apps(self, event: ft.ControlEvent | None = None) -> None:
+        for switch in self.app_switches.values():
+            switch.value = False
+        self.page.run_task(self._update)
+
     def _build_settings_view(self) -> None:
         provider = PROVIDERS_BY_ID.get(self.config.active_provider, {})
         entry = self.config.providers.get(self.config.active_provider, {})
@@ -709,6 +799,7 @@ class JarvisApp:
         self.settings_view = ft.Column(
             [
                 self._title("Configurações", "⚙️"),
+                ft.Text(f"Versão instalada: {VERSION}", size=12, color=theme.MUTED),
                 self.provider_dropdown,
                 ft.Row([self.model_dropdown, self.fetch_models_btn]),
                 self.models_status,
@@ -726,6 +817,8 @@ class JarvisApp:
                     self._primary("Baixar APK", Icons.DOWNLOAD, self.install_update),
                 ]),
                 self.update_status,
+                divider,
+                self._build_allowed_apps(),
                 divider,
                 ft.Row([
                     self._primary("Salvar", Icons.SAVE, self.save_settings),
@@ -820,9 +913,15 @@ class JarvisApp:
         self.config.github_token = (self.update_token_field.value or "").strip()
         self.config.update_enabled = bool(self.update_switch.value)
         self.config.update_check_on_start = bool(self.update_start_switch.value)
+        self.config.mobile_allowed_apps = [
+            package for package, switch in self.app_switches.items() if switch.value
+        ]
         try:
             self.config.save()
-            self.settings_status.value = "Configurações salvas."
+            self.settings_status.value = (
+                "Configurações salvas. "
+                f"({len(self.config.mobile_allowed_apps)} app(s) permitido(s).)"
+            )
             # Remove o aviso de configuração assim que o app fica pronto.
             for control in list(self.chat.controls):
                 if getattr(control, "data", None) == "setup-hint":
@@ -848,16 +947,17 @@ class JarvisApp:
         try:
             if self.permissions is None:
                 self.permissions = ft.PermissionHandler()
-                self.page.overlay.append(self.permissions)
+                self._attach(self.permissions)
             for permission in (
                 getattr(ft.PermissionType, "MICROPHONE", None),
                 getattr(ft.PermissionType, "LOCATION", None),
                 getattr(ft.PermissionType, "PHOTOS", None),
             ):
                 if permission is not None:
-                    self.permissions.request_permission(permission)
+                    await self._invoke(self.permissions, "request_permission", permission)
             self.settings_status.value = "Permissões solicitadas."
         except Exception:
+            logger.warning("Falha ao pedir permissões", exc_info=True)
             self.settings_status.value = "Abra Permissões no Android se precisar."
         await self._update()
 
@@ -896,8 +996,12 @@ class JarvisApp:
         notes = (info.notes or "Nova versão disponível.")[:600]
 
         def close(event: ft.ControlEvent) -> None:
-            dialog.open = False
-            self.page.run_task(self._update)
+            closer = getattr(self.page, "close", None)
+            if callable(closer):
+                closer(dialog)
+            else:
+                dialog.open = False
+                self.page.run_task(self._update)
 
         def open_page(event: ft.ControlEvent) -> None:
             self._launch(info.page_url)
@@ -912,9 +1016,13 @@ class JarvisApp:
                 self._secondary("Fechar", Icons.CLOSE, close),
             ],
         )
-        self.page.dialog = dialog
-        dialog.open = True
-        await self._update()
+        opener = getattr(self.page, "open", None)
+        if callable(opener):
+            opener(dialog)  # API atual do Flet 0.28
+        else:
+            self.page.dialog = dialog
+            dialog.open = True
+            await self._update()
 
     async def install_update(self, event: ft.ControlEvent | None = None) -> None:
         info = self._update_info
@@ -926,15 +1034,33 @@ class JarvisApp:
         self.update_status.value = "Baixando o APK..."
         await self._update()
         try:
-            target = paths.private_root() / "updates" / "JarvisMobile.apk"
+            # O instalador do Android não consegue abrir um arquivo da pasta PRIVADA do app (e
+            # file:// é bloqueado). Salva em Download para o usuário tocar nele no app Arquivos.
+            target = self._apk_destination()
             await asyncio.to_thread(
                 updater.download, info, "JarvisMobile.apk", self.config.github_token, target
             )
-            self.update_status.value = "APK baixado. Confirme a instalação no celular."
-            self._launch(target.as_uri())
+            where = "Download" if target.parent.name == "Download" else str(target.parent)
+            self.update_status.value = (
+                f"APK baixado em {where}. Abra o app Arquivos, toque em JarvisMobile.apk "
+                "e confirme a instalação (se pedir, permita instalar apps desta fonte)."
+            )
         except Exception as exc:
+            logger.warning("Falha ao baixar APK", exc_info=True)
             self.update_status.value = f"Não consegui baixar: {type(exc).__name__}: {exc}"
         await self._update()
+
+    @staticmethod
+    def _apk_destination() -> Path:
+        shared = paths.external_root() / "Download"
+        try:
+            shared.mkdir(parents=True, exist_ok=True)
+            probe = shared / ".jarvis_write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return shared / "JarvisMobile.apk"
+        except OSError:
+            return paths.private_root() / "updates" / "JarvisMobile.apk"
 
     async def _check_updates_startup(self) -> None:
         config = self.config
@@ -974,10 +1100,15 @@ class JarvisApp:
             bgcolor=theme.SIDEBAR,
             indicator_color=theme.alpha(theme.CYAN, 0.14),
         )
+        # SafeArea: no Android 15 o app é desenhado por baixo da barra de status/gestos;
+        # sem isso o título e a barra de navegação ficavam cobertos pelo sistema.
         self.page.add(
-            ft.Container(
-                content=ft.Column([self.content, self.nav], expand=True),
-                bgcolor=theme.BG,
+            ft.SafeArea(
+                ft.Container(
+                    content=ft.Column([self.content, self.nav], expand=True),
+                    bgcolor=theme.BG,
+                    expand=True,
+                ),
                 expand=True,
             )
         )

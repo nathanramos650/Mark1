@@ -105,12 +105,13 @@ class TestMobileTools(MobileDataCase):
         self.assertIn("Nathan", execute("recall_memory", {}).content)
         self.assertTrue(execute("forget_memory", {"query": "café"}).ok)
 
-    def test_open_app_uses_intent_and_falls_back_to_store(self) -> None:
+    def test_open_app_uses_deep_link_that_android_understands(self) -> None:
         urls: list[str] = []
         with patch.object(runtime, "launch_fn", lambda url: urls.append(url) or True):
             result = execute("open_app", {"name": "whatsapp"})
         self.assertTrue(result.ok)
-        self.assertIn("com.whatsapp", urls[0])
+        self.assertTrue(urls[0].startswith("https://wa.me"), urls)
+        self.assertFalse(urls[0].startswith("intent:"))
 
     def test_copy_file_and_file_info(self) -> None:
         source = self.base / "Download" / "orig.txt"

@@ -206,6 +206,9 @@ class Config:
     fish_audio_model: str = "s2.1-pro-free"
     first_run_done: bool = False
 
+    # -- Android: lista de apps que o agente pode abrir (None = todos) -----
+    mobile_allowed_apps: list[str] | None = None
+
     # -- atualizações via GitHub (repositório privado exige token) ----------
     github_repo: str = "nathanramos650/Mark1"
     github_token: str = ""
@@ -255,6 +258,7 @@ class Config:
             "fish_audio_reference_id": self.fish_audio_reference_id,
             "fish_audio_model": self.fish_audio_model,
             "first_run_done": self.first_run_done,
+            "mobile_allowed_apps": self.mobile_allowed_apps,
             "github_repo": self.github_repo,
             "github_token": self.github_token,
             "update_enabled": self.update_enabled,

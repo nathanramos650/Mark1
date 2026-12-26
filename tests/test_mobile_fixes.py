@@ -1,0 +1,316 @@
+"""Testes das correções do app Android (rodam sem Flet rodando e sem celular)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+os.environ["JARVIS_MOBILE"] = "1"
+
+import flet as ft  # noqa: E402
+
+from jarvis.config import Config  # noqa: E402
+from jarvis_mobile import paths, policy, tools, voice  # noqa: E402
+from jarvis_mobile.app import JarvisApp  # noqa: E402
+from jarvis_mobile.runtime import runtime  # noqa: E402
+from jarvis_mobile.tools import _decode_page  # noqa: E402
+
+
+class MobileCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self._env = patch.dict(os.environ, {
+            "JARVIS_MOBILE_ROOT": str(self.base),
+            "APPDATA": str(self.base / "dados"),
+            "HOME": str(self.base / "home"),
+            "USERPROFILE": str(self.base / "home"),
+        })
+        self._env.start()
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        self._tmp.cleanup()
+
+
+class TestScreenUpdate(MobileCase):
+    def test_update_uses_sync_page_update_not_update_async(self) -> None:
+        """Flet 0.28 não tem update_async: o app antigo nunca redesenhava a tela."""
+        page = MagicMock(spec=["update", "overlay"])  # sem update_async, como no Flet 0.28
+        fake = MagicMock()
+        fake.page = page
+        asyncio.run(JarvisApp._update(fake))
+        page.update.assert_called_once()
+
+    def test_update_failure_is_logged_not_raised(self) -> None:
+        fake = MagicMock()
+        fake.page.update.side_effect = RuntimeError("boom")
+        with self.assertLogs("jarvis_mobile.app", level="WARNING"):
+            asyncio.run(JarvisApp._update(fake))
+
+    def test_invoke_prefers_async_variant(self) -> None:
+        class Control:
+            async def start_recording_async(self, **kw):
+                return ("async", kw)
+
+            def start_recording(self, **kw):
+                return ("sync", kw)
+
+        result = asyncio.run(
+            JarvisApp._invoke(MagicMock(), Control(), "start_recording", output_path="x")
+        )
+        self.assertEqual(result[0], "async")
+
+    def test_invoke_runs_sync_method_in_thread_when_no_async(self) -> None:
+        class Control:
+            def has_permission(self):
+                return True
+
+        self.assertTrue(asyncio.run(JarvisApp._invoke(MagicMock(), Control(), "has_permission")))
+
+    def test_attach_adds_control_and_updates_page(self) -> None:
+        fake = MagicMock()
+        fake.page.overlay = []
+        control = object()
+        JarvisApp._attach(fake, control)
+        self.assertEqual(fake.page.overlay, [control])
+        fake.page.update.assert_called_once()
+
+    def test_apk_goes_to_shared_download_folder(self) -> None:
+        target = JarvisApp._apk_destination()
+        self.assertEqual(target, self.base / "Download" / "JarvisMobile.apk")
+
+    def test_apk_falls_back_to_private_folder_when_download_is_blocked(self) -> None:
+        (self.base / "Download").write_text("arquivo no lugar da pasta")  # mkdir passa a falhar
+        target = JarvisApp._apk_destination()
+        self.assertEqual(target.name, "JarvisMobile.apk")
+        self.assertEqual(target.parent.name, "updates")
+
+
+class TestPrivateRoot(MobileCase):
+    def test_falls_back_to_appdata_when_home_is_not_writable(self) -> None:
+        blocker = self.base / "home"
+        blocker.write_text("não é pasta")  # Path.home()/Jarvis não pode ser criado
+        root = paths.private_root()
+        self.assertEqual(root, self.base / "dados" / "Jarvis")
+
+
+class TestOpenAndApps(MobileCase):
+    def test_open_app_never_sends_intent_url_first(self) -> None:
+        urls: list[str] = []
+        with patch.object(runtime, "launch_fn", lambda url: urls.append(url) or True):
+            for name in ("whatsapp", "youtube", "maps", "gmail", "chrome"):
+                result = tools.execute("open_app", {"name": name})
+                self.assertTrue(result.ok, name)
+        self.assertTrue(all(not u.startswith("intent:") for u in urls), urls)
+
+    def test_open_app_without_link_is_honest_when_nothing_works(self) -> None:
+        with patch.object(runtime, "launch_fn", lambda url: False):
+            result = tools.execute("open_app", {"name": "calculadora"})
+        self.assertFalse(result.ok)
+
+    def test_open_item_tells_where_the_file_is(self) -> None:
+        target = self.base / "Documents" / "a.txt"
+        target.parent.mkdir(parents=True)
+        target.write_text("oi")
+        with patch.object(runtime, "launch_fn", lambda url: True):
+            result = tools.execute("open_item", {"path": str(target)})
+        payload = json.loads(result.content)
+        self.assertEqual(payload["path"], str(target))
+        self.assertIn(str(target), payload["message"])
+
+    def test_launch_forces_external_application_on_android(self) -> None:
+        """Sem _blank, o Flet 0.28 abre http(s) no navegador interno, não no app nativo."""
+        app = JarvisApp.__new__(JarvisApp)
+        app.page = MagicMock()
+        self.assertTrue(app._launch("https://wa.me/"))
+        app.page.launch_url.assert_called_once_with(
+            "https://wa.me/", web_window_name="_blank"
+        )
+
+    def test_runtime_launch_returns_callback_result(self) -> None:
+        with patch.object(runtime, "launch_fn", lambda url: False):
+            self.assertFalse(runtime.launch("https://wa.me/"))
+        with patch.object(runtime, "launch_fn", lambda url: True):
+            self.assertTrue(runtime.launch("https://wa.me/"))
+
+
+class TestAllowedApps(MobileCase):
+    def test_all_apps_allowed_by_default(self) -> None:
+        self.assertIsNone(policy.allowed_apps(Config()))
+        self.assertTrue(policy.app_allowed("com.whatsapp", "whatsapp", Config()))
+
+    def test_whitelist_blocks_apps_not_selected(self) -> None:
+        cfg = Config()
+        cfg.mobile_allowed_apps = ["com.whatsapp", "com.google.android.apps.maps"]
+        self.assertTrue(policy.app_allowed("com.whatsapp", "whatsapp", cfg))
+        self.assertTrue(policy.app_allowed("com.google.android.apps.maps", "maps", cfg))
+        self.assertFalse(policy.app_allowed("com.google.android.youtube", "youtube", cfg))
+        with patch.object(Config, "load", return_value=cfg):
+            with patch.object(runtime, "launch_fn", lambda url: True):
+                blocked = tools.execute("open_app", {"name": "youtube"})
+                allowed = tools.execute("open_app", {"name": "whatsapp"})
+        self.assertFalse(blocked.ok)
+        self.assertIn("Ajustes", blocked.content)
+        self.assertTrue(allowed.ok)
+
+    def test_empty_whitelist_blocks_every_app(self) -> None:
+        cfg = Config()
+        cfg.mobile_allowed_apps = []
+        with patch.object(Config, "load", return_value=cfg), patch.object(
+            runtime, "launch_fn", lambda url: True
+        ):
+            result = tools.execute("open_app", {"name": "whatsapp"})
+        self.assertFalse(result.ok)
+
+    def test_settings_switches_persist_whitelist(self) -> None:
+        app = JarvisApp(MagicMock())
+        self.assertIn("com.whatsapp", app.app_switches)
+        for package, switch in app.app_switches.items():
+            switch.value = package != "com.whatsapp"
+        asyncio.run(app.save_settings(None))
+        saved = Config.load().mobile_allowed_apps
+        self.assertNotIn("com.whatsapp", saved)
+        self.assertIn("com.google.android.youtube", saved)
+        with patch.object(runtime, "launch_fn", lambda url: True):
+            self.assertFalse(tools.execute("open_app", {"name": "whatsapp"}).ok)
+
+    def test_select_all_and_none_buttons(self) -> None:
+        app = JarvisApp(MagicMock())
+        app.page = MagicMock()
+        app._select_no_apps()
+        self.assertTrue(all(not s.value for s in app.app_switches.values()))
+        app._select_all_apps()
+        self.assertTrue(all(s.value for s in app.app_switches.values()))
+
+
+class TestMobileWeb(MobileCase):
+    def test_local_network_is_blocked(self) -> None:
+        for url in ("http://192.168.0.1/", "http://127.0.0.1:8000", "http://169.254.169.254/"):
+            with self.assertRaises(ValueError, msg=url):
+                tools._ensure_public_host(url)
+
+    def test_read_webpage_does_not_request_local_addresses(self) -> None:
+        with patch.object(tools.requests, "get") as getter:
+            result = tools.execute("read_webpage", {"url": "http://192.168.0.1/admin"})
+        self.assertFalse(result.ok)
+        getter.assert_not_called()
+
+    def test_accents_survive_pages_without_charset(self) -> None:
+        self.assertEqual(_decode_page("ação".encode("utf-8"), "ISO-8859-1"), "ação")
+        self.assertEqual(_decode_page("coração".encode("cp1252"), None), "coração")
+
+    def test_download_falls_back_to_private_folder(self) -> None:
+        (self.base / "Download").write_text("bloqueia mkdir")
+        response = MagicMock()
+        response.__enter__ = lambda s: s
+        response.__exit__ = lambda s, *a: False
+        response.iter_content.return_value = iter([b"dados"])
+        with patch.object(tools, "_ensure_public_host"), patch.object(
+            tools.requests, "get", return_value=response
+        ):
+            result = tools.execute("download_file", {"url": "https://exemplo.com/a.pdf", "folder": "downloads"})
+        self.assertTrue(result.ok, result.content)
+        self.assertIn("privado", result.content)
+
+
+class TestVoiceProviders(MobileCase):
+    def _config(self, base_url: str, key: str = "k", kind: str = "openai") -> Config:
+        cfg = Config()
+        cfg.active_provider = "custom_test"
+        cfg.providers = {"custom_test": {"kind": kind, "base_url": base_url, "api_key": key, "model": "m"}}
+        return cfg
+
+    def test_groq_uses_its_own_whisper_model(self) -> None:
+        self.assertEqual(
+            voice._transcription_model({"base_url": "https://api.groq.com/openai/v1"}),
+            "whisper-large-v3-turbo",
+        )
+        self.assertEqual(
+            voice._transcription_model({"base_url": "https://api.openai.com/v1"}), "whisper-1"
+        )
+
+    def test_transcription_support_detection(self) -> None:
+        with patch.object(Config, "active", lambda self: self.providers["custom_test"]):
+            self.assertTrue(voice.transcription_supported(self._config("https://api.openai.com/v1")))
+            self.assertTrue(voice.transcription_supported(self._config("https://api.groq.com/openai/v1")))
+            self.assertFalse(voice.transcription_supported(self._config("https://openrouter.ai/api/v1")))
+            self.assertFalse(voice.transcription_supported(self._config("https://api.openai.com/v1", key="")))
+            self.assertFalse(voice.transcription_supported(self._config("https://api.anthropic.com/v1", kind="anthropic")))
+
+    def test_stt_never_uses_chat_model_as_whisper_model(self) -> None:
+        cfg = self._config("https://api.openai.com/v1")
+        with patch.object(Config, "active", lambda self: self.providers["custom_test"]):
+            candidates = voice._stt_candidates(cfg)
+        self.assertEqual(candidates[0][2], "whisper-1")
+
+
+class TestDialogAndLayout(MobileCase):
+    def test_update_dialog_uses_flet_028_page_open(self) -> None:
+        info = MagicMock(version="1.0.99", notes="Correções Android", page_url="https://github.com")
+        app = JarvisApp(MagicMock())
+        asyncio.run(app._show_update_dialog(info))
+        app.page.open.assert_called_once()
+
+    def test_build_wraps_interface_in_safe_area(self) -> None:
+        added: list = []
+
+        class FakePage:
+            overlay = []
+            width = 400
+
+            def update(self, *controls):
+                pass
+
+            def add(self, *controls):
+                added.extend(controls)
+
+            def run_task(self, handler, *args, **kwargs):
+                pass  # sem loop de eventos neste teste
+
+        app = JarvisApp(FakePage())
+        with patch.object(app.nucleo, "start"):
+            app.build()
+        self.assertEqual(len(added), 1)
+        self.assertIsInstance(added[0], ft.SafeArea)
+
+    def test_get_location_attaches_control_and_asks_permission(self) -> None:
+        app = JarvisApp.__new__(JarvisApp)
+        app.page = MagicMock()
+        app.page.overlay = []
+        app.geolocator = None
+        locator = MagicMock()
+        locator.get_current_position.return_value = MagicMock(latitude=-23.5, longitude=-46.6, accuracy=10)
+        with patch("jarvis_mobile.app.ft.Geolocator", return_value=locator):
+            data = app._get_location()
+        self.assertEqual(data["latitude"], -23.5)
+        self.assertIn(locator, app.page.overlay)
+        app.page.update.assert_called_once()
+        locator.request_permission.assert_called_once()
+
+    def test_ask_permissions_uses_async_invoke(self) -> None:
+        app = JarvisApp(MagicMock())
+        calls = []
+
+        class Handler:
+            async def request_permission_async(self, permission):
+                calls.append(permission)
+
+        app.permissions = Handler()
+        asyncio.run(app.ask_permissions(None))
+        self.assertGreater(len(calls), 0)
+        self.assertIn("Permissões solicitadas", app.settings_status.value)
+
+
+if __name__ == "__main__":
+    unittest.main()

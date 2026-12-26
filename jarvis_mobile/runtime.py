@@ -35,8 +35,8 @@ class Runtime:
         if self.launch_fn is None:
             return False
         try:
-            self.launch_fn(url)
-            return True
+            # Antes devolvia True sempre, mesmo quando o callback respondia False.
+            return bool(self.launch_fn(url))
         except Exception:
             return False
 

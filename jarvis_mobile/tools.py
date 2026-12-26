@@ -33,6 +33,7 @@ from jarvis.config import Config
 from jarvis.tools.base import Tool, execute_tool, schema, tools_for
 
 from . import paths
+from .policy import _APP_LINKS, _PACKAGES, app_allowed
 from .runtime import runtime
 
 REGISTRY: dict[str, Tool] = {}
@@ -50,24 +51,27 @@ _FUNCTIONS = {
     "log10": math.log10, "sin": math.sin, "cos": math.cos, "tan": math.tan,
 }
 _CONSTANTS = {"pi": math.pi, "e": math.e}
-_PACKAGES = {
-    "whatsapp": "com.whatsapp", "zap": "com.whatsapp",
-    "youtube": "com.google.android.youtube",
-    "instagram": "com.instagram.android",
-    "facebook": "com.facebook.katana",
-    "telegram": "org.telegram.messenger",
-    "spotify": "com.spotify.music",
-    "netflix": "com.netflix.mediaclient",
-    "gmail": "com.google.android.gm",
-    "maps": "com.google.android.apps.maps", "mapa": "com.google.android.apps.maps",
-    "drive": "com.google.android.apps.docs",
-    "câmera": "com.android.camera2", "camera": "com.android.camera2",
-    "galeria": "com.google.android.apps.photos", "fotos": "com.google.android.apps.photos",
-    "navegador": "com.android.chrome", "chrome": "com.android.chrome",
-    "loja": "com.android.vending", "play store": "com.android.vending",
-    "calculadora": "com.google.android.calculator",
-    "relógio": "com.google.android.deskclock", "relogio": "com.google.android.deskclock",
-}
+
+_META_CHARSET = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)""", re.IGNORECASE)
+
+
+def _decode_page(data: bytes, declared: str | None) -> str:
+    """requests assume ISO-8859-1 sem charset declarado e troca os acentos; evita isso."""
+    names: list[str] = []
+    if declared and declared.lower() not in ("iso-8859-1", "latin-1"):
+        names.append(declared)
+    meta = _META_CHARSET.search(data[:4096])
+    if meta:
+        names.append(meta.group(1).decode("ascii", errors="ignore"))
+    for name in names:
+        try:
+            return data.decode(name)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
 
 
 def mobile_tool(
@@ -333,7 +337,7 @@ def read_webpage(url: str, max_chars: int = 8000) -> dict:
         _ensure_public_host(target)
         response = requests.get(target, headers={"User-Agent": _UA}, timeout=25)
         response.raise_for_status()
-        raw = response.text
+        raw = _decode_page(response.content[: 5 * 1024 * 1024], response.encoding)
         text = re.sub(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", raw)
         text = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>|</h\d>|</tr>", "\n", text)
         text = html.unescape(re.sub(r"(?s)<[^>]+>", " ", text))
@@ -378,7 +382,16 @@ def download_file(url: str, filename: str = "", folder: str = "downloads") -> di
         target = _normalize_url(url)
         _ensure_public_host(target)
         destination = paths.resolve_folder(folder or "downloads")
-        destination.mkdir(parents=True, exist_ok=True)
+        fallback_note = ""
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+            (destination / ".jarvis_write_test").write_text("ok", encoding="utf-8")
+            (destination / ".jarvis_write_test").unlink()
+        except OSError:
+            # Android 11+ pode negar escrita na pasta compartilhada: salva no espaço do app.
+            destination = paths.private_root() / "Downloads"
+            destination.mkdir(parents=True, exist_ok=True)
+            fallback_note = " O Android não deixou gravar na pasta pedida, então salvei no espaço privado do Jarvis."
         name = paths.safe_name(filename) if filename.strip() else paths.safe_name(Path(urlparse(target).path).name or "download")
         path = paths.unique_path(destination / name)
         with requests.get(target, headers={"User-Agent": _UA}, stream=True, timeout=60) as response:
@@ -387,9 +400,9 @@ def download_file(url: str, filename: str = "", folder: str = "downloads") -> di
                 for chunk in response.iter_content(8192):
                     if chunk:
                         handle.write(chunk)
-        return {"ok": True, "message": f"Baixado: {path.name} ({paths.human_size(path.stat().st_size)}).", "path": str(path), "display": f"Baixado: {path.name}"}
+        return {"ok": True, "message": f"Baixado: {path.name} ({paths.human_size(path.stat().st_size)}).{fallback_note}", "path": str(path), "display": f"Baixado: {path.name}"}
     except Exception as exc:
-        return {"ok": False, "message": f"Falha no download: {type(exc).__name__}", "display": "Falha no download"}
+        return {"ok": False, "message": f"Falha no download: {exc}", "display": "Falha no download"}
 
 
 # ---------------------------------------------------------------------------
@@ -727,10 +740,19 @@ def open_item(path: str) -> dict:
         target = paths.resolve_file(path)
         if not target.exists():
             return {"ok": False, "message": "Não encontrei esse item.", "display": "Não encontrado"}
+        # O Android bloqueia file:// entre apps (FileUriExposedException) e o Flet não tem
+        # FileProvider; por isso não dá para garantir a abertura. Seja honesto com o usuário.
         url = target.as_uri() if target.is_absolute() else str(target)
-        if runtime.launch(url):
-            return {"ok": True, "message": f"Abrindo {target.name}.", "display": f"Abrindo: {target.name}"}
-        return {"ok": False, "message": "O celular não permitiu abrir esse item diretamente.", "display": "Não foi possível abrir"}
+        runtime.launch(url)
+        return {
+            "ok": True,
+            "message": (
+                f"Pedi ao Android para abrir {target.name}. Se nada abrir, o Android não permite que o "
+                f"Jarvis abra arquivos direto: ele está em {target} e dá para abrir pelo app Arquivos."
+            ),
+            "path": str(target),
+            "display": f"Local: {target}",
+        }
     except Exception as exc:
         return {"ok": False, "message": f"Erro ao abrir: {exc}", "display": "Falha ao abrir"}
 
@@ -753,7 +775,8 @@ def list_installed_apps() -> dict:
 
 @mobile_tool(
     "open_app",
-    "Abre um aplicativo instalado no celular pelo nome (whatsapp, youtube, câmera, maps...).",
+    "Abre um aplicativo instalado no celular pelo nome (whatsapp, youtube, câmera, maps...), "
+    "desde que esteja marcado em Ajustes > Apps permitidos.",
     schema({"name": {"type": "string", "description": "Nome do app."}}, ["name"]),
     label="Abrir app",
 )
@@ -767,11 +790,29 @@ def open_app(name: str) -> dict:
                 break
     if not package:
         return {"ok": False, "message": f"Não conheço o app '{name}'. Diga o nome do pacote dele.", "display": "App desconhecido"}
+    if not app_allowed(package, name):
+        return {
+            "ok": False,
+            "message": (
+                f"Você não permitiu o Jarvis abrir {name}. "
+                "Marque esse app em Ajustes > Apps permitidos para liberar."
+            ),
+            "display": "App bloqueado",
+        }
+    link = _APP_LINKS.get(package)
+    if link and runtime.launch(link):
+        return {
+            "ok": True,
+            "message": f"Pedi ao Android para abrir {name}. Se o app não estiver instalado, abre no navegador.",
+            "display": f"Abrindo: {name}",
+        }
     if runtime.launch(f"intent:#Intent;package={package};end"):
-        return {"ok": True, "message": f"Abrindo {name}.", "display": f"Abrindo: {name}"}
-    if runtime.launch(f"https://play.google.com/store/apps/details?id={package}"):
-        return {"ok": True, "message": f"Não consegui abrir diretamente; abri a loja para {name}.", "display": "Abrindo na loja"}
-    return {"ok": False, "message": "Não consegui abrir o app.", "display": "Falha ao abrir"}
+        return {"ok": True, "message": f"Tentei abrir {name}, mas o Android pode não permitir. Se nada abrir, abra pelo ícone.", "display": f"Abrindo: {name}"}
+    return {
+        "ok": False,
+        "message": f"O Android não permite que o Jarvis abra {name} direto. Peça para o usuário abrir pelo ícone do app.",
+        "display": "Não foi possível abrir",
+    }
 
 
 @mobile_tool(

@@ -44,7 +44,9 @@ def system_prompt(config: Config) -> str:
         "(espaço privado do Jarvis). 'Na Downloads' = parent='downloads'.",
         "- Para criar pasta: create_folder(path='nome da pasta nova', parent='downloads'). "
         "O nome NÃO deve ser confundido com a pasta do sistema.",
-        "- Para abrir apps: open_app(name) com nomes como whatsapp, youtube, câmera, maps, gmail.",
+        "- Para abrir apps: open_app(name) com nomes como whatsapp, youtube, câmera, maps, gmail. "
+        "Só abre apps marcados pelo usuário em Ajustes > Apps permitidos; se estiver bloqueado, "
+        "peça para ele liberar o app lá, e não diga que abriu.",
         "- Para pesquisar: web_search(query) devolve resultados em texto; use open_link(url) "
         "se o usuário quiser abrir o site.",
         "- Para arquivos: list_files, search_files, read_file, write_file, move_file, "

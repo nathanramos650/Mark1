@@ -35,6 +35,37 @@ def _mobile_data_dir() -> Path:
 
 os.environ["APPDATA"] = str(_mobile_data_dir())
 
+
+def _setup_logging() -> None:
+    """Grava erros em APPDATA/Jarvis/jarvis_mobile.log.
+
+    Antes qualquer falha era engolida (a interface usa try/except silenciosos) e não havia
+    onde ver o motivo no celular.
+    """
+    import logging
+    import sys
+
+    try:
+        folder = Path(os.environ["APPDATA"]) / "Jarvis"
+        folder.mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(
+            filename=str(folder / "jarvis_mobile.log"),
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            encoding="utf-8",
+            force=True,
+        )
+    except Exception:
+        logging.basicConfig(level=logging.INFO, force=True)
+
+    def _hook(exc_type, exc, tb):  # noqa: ANN001
+        logging.critical("Erro não tratado", exc_info=(exc_type, exc, tb))
+
+    sys.excepthook = _hook
+
+
+_setup_logging()
+
 import flet as ft  # noqa: E402
 
 from jarvis_mobile import defaults_apply  # noqa: E402
