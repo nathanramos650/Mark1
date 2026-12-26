@@ -41,7 +41,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
       - name: Instalar plataforma Android
         run: sdkmanager "platforms;android-35" "build-tools;34.0.0"
       - name: Instalar flet (o APK não usa os pacotes de desktop)

@@ -181,19 +181,31 @@ def _protected(path: Path) -> bool:
         resolved = path.resolve()
     except OSError:
         resolved = path.absolute()
+    def _norm(raw: str | None, *parts: str) -> str | None:
+        if not raw:
+            return None
+        path = Path(raw)
+        for part in parts:
+            path = path / part
+        try:
+            return str(path.resolve()).lower()
+        except OSError:
+            return str(path.absolute()).lower()
+
     sensitive = []
     for env in ("WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "SystemRoot"):
-        root = os.getenv(env)
+        root = _norm(os.getenv(env))
         if root:
-            sensitive.append(root.lower())
+            sensitive.append(root)
     # Pastas de inicialização: um arquivo escrito aqui roda sozinho a cada login.
     # Era possível um site (prompt injection) mandar o Jarvis baixar/gravar um script ali.
-    appdata = os.getenv("APPDATA")
-    if appdata:
-        sensitive.append(str(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup").lower())
-    programdata = os.getenv("ProgramData")
-    if programdata:
-        sensitive.append(str(Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup").lower())
+    # Resolver os roots evita burlar a checagem com caminhos curtos (8.3) do TEMP.
+    for env in ("APPDATA", "ProgramData"):
+        root = _norm(
+            os.getenv(env), "Microsoft", "Windows", "Start Menu", "Programs", "Startup"
+        )
+        if root:
+            sensitive.append(root)
     text = str(resolved).lower()
     return any(text == root or text.startswith(root + os.sep) for root in sensitive)
 
