@@ -47,3 +47,31 @@ verificação e a preparação do push.
 - Limites HTTP 429 dos modelos gratuitos do OpenRouter são externos ao app. Trocar de
   modelo/provedor ajuda; criar uma chave gratuita no Gemini/Groq é a alternativa mais
   estável.
+
+## Pendente — ÚLTIMA COISA A RETOMAR (abrir apps no Android)
+
+Relato do usuário após instalar a v1.0.4: "eu peço pra abrir app e não funciona; pedi pra
+abrir alguns e precisa de permissão, não dá certo". Ficou para outro dia; **não alterar código
+agora**. Diagnóstico já feito para não repetir pesquisa:
+
+- O APK v1.0.4 tem `targetSdkVersion=35`, permissões de câmera/microfone/localização/storage e
+  `<queries>` **apenas** para `GET_CONTENT */*` (não declara `VIEW https` nem pacotes).
+- `_launch()` já usa `page.launch_url(url, web_window_name="_blank")`, que no Flet 0.28.3
+  (`reducers.dart` + `utils/launch_url.dart`) força `LaunchMode.externalApplication`. O
+  `url_launcher` do Android faz `activity.startActivity(Intent.ACTION_VIEW, uri)` direto (não
+  passa por `canLaunchUrl`), então `<queries>` não bloqueia o `startActivity` em si.
+- `open_app` (em `jarvis_mobile/tools.py`) **só conhece 16 apps** (`_PACKAGES` em
+  `jarvis_mobile/policy.py`) e **só abre se o pacote estiver em `mobile_allowed_apps`**
+  (whitelist em Ajustes > Apps que o Jarvis pode abrir). Apps fora do catálogo respondem
+  "Não conheço o app... Diga o nome do pacote"; apps desmarcados respondem "Você não permitiu
+  o Jarvis abrir ... Marque esse app em Ajustes > Apps permitidos" — esta é a provável origem
+  da mensagem de "precisa de permissão".
+- Abertura direta por pacote: `intent:#Intent;package=...;end` **não funciona** via
+  `startActivity` (só o Chrome interpreta `intent:`). Alternativa universal sem plugin nativo:
+  `market://launch?id=<package>` (Google Play), mas depende do Play Store e, em devices sem
+  Play Services falha. A solução robusta exigiria plugin nativo Android
+  (`PackageManager.getLaunchIntentForPackage`) ou declarar `<queries>` de `VIEW` no build.
+- Ao retomar: pedir ao usuário **quais apps** e a **mensagem exata / `jarvis_mobile.log`**;
+  ampliar o catálogo (TikTok, Uber, iFood, Discord, X, LinkedIn, Mercado Livre, bancos, etc.),
+  aceitar nome de pacote explícito (`com.empresa.app`), revisar se a whitelist está marcada e
+  considerar fallback `market://launch?id=` + `<queries>` no `flet build apk`.
