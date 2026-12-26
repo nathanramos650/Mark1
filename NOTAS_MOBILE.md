@@ -79,6 +79,19 @@ alterar código agora, só anotar**. Diagnóstico já feito para não repetir pe
   interface usa `intent:#Intent;action=android.media.action.IMAGE_CAPTURE;end`, também não
   resolvido por `ACTION_VIEW`. Ter a permissão `CAMERA` concedida **não ajuda a abrir o app**
   (ela é para captura via plugin, não para lançar a activity).
+- Ideia do usuário para a solução (registrada, **não implementada**): "dar pra ele scannear os
+  apps e conceder permissão". Ou seja, na tela de Ajustes um botão **Scanear apps** que lista
+  os apps realmente instalados no celular (em vez do catálogo fixo de 16) e deixa marcar quais
+  o Jarvis pode abrir, com detecção automática do pacote de câmera do fabricante.
+  - Viabilidade: o Flet 0.28.3 **não expõe** `PackageManager` nem lançamento por pacote (só
+    `page.launch_url` / `can_launch_url`). Para varrer e abrir apps de verdade é preciso um
+    plugin nativo Android (Kotlin/Java + MethodChannel: `queryIntentActivities` /
+    `getLaunchIntentForPackage` + `startActivity`), e declarar `<queries>` (ou
+    `QUERY_ALL_PACKAGES`, sujeito à política da Play Store) no manifest do build.
+  - Sobre "conceder permissão": o app **não pode conceder** permissões do Android em nome do
+    usuário; pode apenas pedir as suportadas pelo Flet (microfone/localização/fotos) e abrir
+    a tela de Permissões do sistema para o usuário liberar. A whitelist de apps é controle
+    interno do Jarvis, não permissão do Android.
 - Ao retomar: pedir ao usuário **quais apps** e a **mensagem exata / `jarvis_mobile.log`**;
   ampliar o catálogo (TikTok, Uber, iFood, Discord, X, LinkedIn, Mercado Livre, bancos, etc.),
   aceitar nome de pacote explícito (`com.empresa.app`), revisar se a whitelist está marcada e
