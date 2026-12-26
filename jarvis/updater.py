@@ -38,12 +38,14 @@ class UpdateInfo:
 
 
 def _headers(token: str) -> dict[str, str]:
-    return {
+    headers = {
         "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {token}",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "Jarvis-Updater/1.0",
     }
+    if (token or "").strip():  # repositório público não precisa de token
+        headers["Authorization"] = f"Bearer {token.strip()}"
+    return headers
 
 
 def _request(
@@ -57,9 +59,17 @@ def _request(
     except requests.exceptions.RequestException as exc:
         raise UpdateError(f"Não foi possível conectar ao GitHub: {type(exc).__name__}") from exc
     if response.status_code in (401, 403):
+        if not (token or "").strip():
+            raise UpdateError(
+                "O GitHub recusou: o repositório é privado ou o limite de consultas sem token foi atingido. "
+                "Informe um token nas configurações ou tente mais tarde."
+            )
         raise UpdateError("Token do GitHub inválido ou sem permissão para este repositório privado.")
     if response.status_code == 404:
-        raise UpdateError("Nenhuma release encontrada. Faça um push para gerar a primeira.")
+        raise UpdateError(
+            "Nenhuma release encontrada. Faça um push para gerar a primeira "
+            "(se o repositório for privado, informe um token)."
+        )
     if response.status_code >= 400:
         raise UpdateError(f"GitHub respondeu HTTP {response.status_code}.")
     return response
@@ -71,8 +81,6 @@ def check(repo: str, token: str) -> UpdateInfo:
     token = (token or "").strip()
     if not _REPO_RE.match(repo):
         raise UpdateError("Repositório inválido. Use o formato usuario/projeto.")
-    if not token:
-        raise UpdateError("Informe o token do GitHub nas configurações.")
 
     try:
         data = _request(f"{API}/repos/{repo}/releases/latest", token, timeout=30).json()

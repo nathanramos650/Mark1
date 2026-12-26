@@ -88,11 +88,12 @@ class TestCheck(unittest.TestCase):
         self.assertEqual(info.notes, "Correções nas pastas")
         self.assertEqual(info.sha256, {})
 
-    def test_invalid_repo_and_missing_token(self) -> None:
+    def test_invalid_repo_is_rejected_and_token_is_optional(self) -> None:
         with self.assertRaises(updater.UpdateError):
             updater.check("repo-sem-barra", "token")
-        with self.assertRaises(updater.UpdateError):
-            updater.check("user/repo", "")
+        # Repositório público: sem token não envia cabeçalho Authorization.
+        self.assertNotIn("Authorization", updater._headers(""))
+        self.assertIn("Authorization", updater._headers("abc"))
 
     def test_private_repo_uses_bearer_header(self) -> None:
         captured = {}

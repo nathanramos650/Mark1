@@ -312,5 +312,77 @@ class TestDialogAndLayout(MobileCase):
         self.assertIn("Permissões solicitadas", app.settings_status.value)
 
 
+class TestStopAndHistory(MobileCase):
+    def _fake_app(self, agent_run):
+        fake = MagicMock()
+        fake.history = [{"role": "user", "content": "antiga"}]
+        fake.busy = True
+        fake.chat.controls = []
+        fake.config.speak_replies = False
+        fake._update = MagicMock(side_effect=lambda: asyncio.sleep(0))
+        fake._chip = lambda text, ok=True: ("chip", text)
+        fake._bubble = lambda text, user=False: ("bubble", text)
+        fake._cancel_event = None
+        agent = MagicMock()
+        agent.run = agent_run
+        fake._new_agent = lambda event: agent
+        return fake
+
+    def test_stop_returns_quickly_and_leaves_history_untouched(self) -> None:
+        import threading as th
+        release = th.Event()
+
+        def slow_run(history, text):
+            release.wait(5)
+            history.append({"role": "assistant", "content": "tarde demais"})
+            return "tarde demais"
+
+        fake = self._fake_app(slow_run)
+
+        async def scenario():
+            task = asyncio.ensure_future(JarvisApp._respond(fake, "oi"))
+            await asyncio.sleep(0.4)
+            fake._cancel_event.set()  # equivale ao botão Parar
+            await asyncio.wait_for(task, timeout=2)
+            release.set()  # libera a thread simulada só depois de provar que a tela já tinha voltado
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            release.set()
+        self.assertEqual(fake.history, [{"role": "user", "content": "antiga"}])
+        self.assertIn(("chip", "Cancelado."), fake.chat.controls)
+        self.assertFalse(fake.busy)
+        self.assertFalse(fake.stop_button.visible)
+
+    def test_normal_run_updates_history_and_shows_answer(self) -> None:
+        def run(history, text):
+            history.append({"role": "user", "content": text})
+            history.append({"role": "assistant", "content": "olá"})
+            return "olá"
+
+        fake = self._fake_app(run)
+        asyncio.run(JarvisApp._respond(fake, "oi"))
+        self.assertEqual(fake.history[-1]["content"], "olá")
+        self.assertIn(("bubble", "olá"), fake.chat.controls)
+        self.assertFalse(fake.busy)
+
+    def test_emit_is_ignored_after_cancel(self) -> None:
+        import threading as th
+        fake = MagicMock()
+        event = th.Event()
+        event.set()
+        JarvisApp._emit(fake, "status", {"text": "x"}, event)
+        fake.page.run_task.assert_not_called()
+
+
+class TestTimerHonesty(MobileCase):
+    def test_timer_warns_it_needs_the_app_open(self) -> None:
+        with patch.object(tools.threading, "Timer"):
+            result = tools.execute("set_timer", {"seconds": 5, "message": "teste"})
+        self.assertTrue(result.ok)
+        self.assertIn("aberto", result.content)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -360,6 +360,14 @@ def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+# Modelos que já responderam "não suporto ferramentas": não gasta uma requisição extra tentando de novo.
+_NO_TOOLS_MODELS: set[str] = set()
+_NO_TOOLS_NOTE = (
+    "(Este modelo não suporta ferramentas, então só consigo conversar. Para abrir apps ou mexer "
+    "em arquivos, escolha outro modelo em Ajustes.)\n\n"
+)
+
+
 def _chat_openai(provider, messages, tools, temperature, max_tokens) -> Reply:
     base_url = (provider.get("base_url") or "").strip().rstrip("/")
     if not base_url:
@@ -375,7 +383,11 @@ def _chat_openai(provider, messages, tools, temperature, max_tokens) -> Reply:
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    if tools:
+    model_key = f"{base_url}|{provider.get('model')}"
+    tools_dropped = False
+    if tools and model_key in _NO_TOOLS_MODELS:
+        tools_dropped = True
+    elif tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
 
@@ -402,6 +414,16 @@ def _chat_openai(provider, messages, tools, temperature, max_tokens) -> Reply:
         if "tool_choice" in message and "tool_choice" in payload:
             payload.pop("tool_choice", None)
             adjusted = True
+        # Muitos modelos (sobretudo os grátis do OpenRouter) respondem 404/400 "No endpoints found
+        # that support tool use". Antes isso virava um erro; agora o app continua só conversando.
+        if "tools" in payload and "tool" in message and any(
+            hint in message for hint in ("support", "endpoints found", "not supported", "unsupported")
+        ):
+            payload.pop("tools", None)
+            payload.pop("tool_choice", None)
+            _NO_TOOLS_MODELS.add(model_key)
+            tools_dropped = True
+            adjusted = True
         if not adjusted:
             raise
         data = _post(url, payload, headers)
@@ -424,6 +446,8 @@ def _chat_openai(provider, messages, tools, temperature, max_tokens) -> Reply:
                 arguments=_parse_arguments(fn.get("arguments")),
             )
         )
+    if tools_dropped and text and not calls:
+        text = _NO_TOOLS_NOTE + text
     return Reply(text=text, tool_calls=calls, raw=data)
 
 

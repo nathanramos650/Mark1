@@ -10,7 +10,8 @@ Versão Flet do Jarvis com ferramentas nativas do celular. O código-fonte fica 
   desktop, e cores para repouso/processando/respondendo. Pausa em segundo plano. Tenta
   usar o renderizador pygame do desktop e cai para a versão nativa se o pacote não existir
   no Android (é o caso neste build).
-- **Cancelar**: botão ⏹ durante a resposta (equivalente ao "parar" do desktop).
+- **Cancelar / Parar**: botão ⏹ durante a resposta interrompe a espera pelo modelo mesmo que a
+  requisição esteja demorando, e não mistura a resposta antiga com a próxima mensagem.
 - **Modelos**: seleção por dropdown com "Buscar modelos" — não é preciso digitar o ID.
 - **HTTP 429**: se o modelo der limite de requisição, o app troca para o "modelo alternativo"
   escolhido em Ajustes (ou para outro provedor com chave salva) e avisa no chat. Modelos
@@ -62,7 +63,7 @@ do celular — sem `flet-desktop`, `pygame`, `psutil` etc., que não existem par
 e depois copia o APK para **`build\apk\JarvisMobile.apk`**.
 
 O APK sai em `build\apk\JarvisMobile.apk` (pacote `com.jarvis.app`, versão lida de
-`jarvis/version.py`, atualmente `1.0.2`). Tanto o script local quanto o GitHub usam
+`jarvis/version.py`, atualmente `1.0.4`). Tanto o script local quanto o GitHub usam
 `--build-number` com o timestamp em segundos, para o Android aceitar instalar por cima
 da versão anterior sem reclamar de downgrade.
 
@@ -93,6 +94,13 @@ Abra **Ajustes** no app e informe:
   se falhar, tenta OpenAI/Groq (quando há chave salva). Sem nenhum desses, use o teclado.
 - **Apps que o Jarvis pode abrir**: marque/desmarque os apps liberados para o assistente e
   toque em **Salvar**.
+- **Atualizações via GitHub**: não exigem token em repositório público; em repositório privado,
+  informe o token. Na verificação ao abrir, sem token o app não consulta a API.
+- **Modelos sem ferramentas**: se o modelo escolhido (comum entre os `:free` do OpenRouter)
+  não suporta chamadas de ferramenta, o Jarvis avisa uma vez e continua só conversando, em vez
+  de travar com erro. Para abrir apps ou mexer em arquivos, escolha outro modelo.
+- **Lembretes**: o aviso só aparece com o Jarvis aberto na tela; com o app em segundo plano ou
+  celular bloqueado o Android pode pausar o timer.
 
 ## Atualizando um APK já instalado
 

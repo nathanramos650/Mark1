@@ -873,7 +873,7 @@ _TTIMERS: list[threading.Timer] = []
 
 @mobile_tool(
     "set_timer",
-    "Cria um lembrete/timer que avisa o usuário depois de um tempo.",
+    "Cria um lembrete/timer que avisa o usuário depois de um tempo. ATENÇÃO: o aviso só aparece com o app aberto na tela (o Android pausa apps em segundo plano); diga isso ao usuário.",
     schema(
         {
             "seconds": {"type": "integer", "description": "Segundos até o aviso."},
@@ -890,7 +890,7 @@ def set_timer(seconds: int, message: str) -> dict:
     timer.daemon = True
     timer.start()
     _TTIMERS.append(timer)
-    return {"ok": True, "message": f"Lembrete configurado para daqui a {delay} segundo(s).", "display": "Lembrete ativo"}
+    return {"ok": True, "message": f"Lembrete configurado para daqui a {delay} segundo(s). Importante: o aviso só aparece se o Jarvis estiver aberto na tela; com o celular bloqueado ou o app em segundo plano o Android pode não deixar avisar.", "display": "Lembrete ativo"}
 
 
 class MobileToolkit:

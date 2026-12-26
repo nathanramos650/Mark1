@@ -59,17 +59,12 @@ class JarvisApp:
         self.config = Config.load()
         self.session = self._load_session()
         self.history: list[dict[str, Any]] = self.session.get("messages", [])
-        self.agent = Agent(
-            self.config,
-            emit=self._emit,
-            confirm=lambda title, detail: True,
-            toolkit=MobileToolkit,
-            prompt_fn=system_prompt,
-            cancelled=lambda: self._cancel_event.is_set(),
-        )
+        # Um evento de cancelamento POR execução: cancelar e enviar logo outra mensagem não
+        # "ressuscita" o agente antigo.
+        self._cancel_event = threading.Event()
+        self.agent = self._new_agent(self._cancel_event)
         self.recording = False
         self.busy = False
-        self._cancel_event = threading.Event()
         self._update_info: updater.UpdateInfo | None = None
 
         paths._ensure_dirs()
@@ -82,6 +77,16 @@ class JarvisApp:
         self._build_files_view()
         self._build_settings_view()
         self._wire_runtime()
+
+    def _new_agent(self, cancel_event: threading.Event) -> Agent:
+        return Agent(
+            self.config,
+            emit=lambda kind, payload: self._emit(kind, payload, cancel_event),
+            confirm=lambda title, detail: True,
+            cancelled=cancel_event.is_set,
+            toolkit=MobileToolkit,
+            prompt_fn=system_prompt,
+        )
 
     # ------------------------------------------------------------------
     # Configuração e controles
@@ -200,8 +205,9 @@ class JarvisApp:
             border=None if user else ft.border.all(1, theme.BORDER_SOFT),
             border_radius=radius,
             padding=ft.padding.symmetric(horizontal=13, vertical=10),
+            # Sem largura fixa: a antiga (82% da tela ao criar a bolha) cortava o texto ao
+            # girar o celular, abrir o teclado ou usar tela dividida.
             margin=ft.margin.only(left=44 if user else 0, right=0 if user else 44),
-            width=self.page.width * 0.82 if self.page.width else 320,
             shadow=ft.BoxShadow(
                 blur_radius=14,
                 color=theme.alpha(theme.ACCENT if user else theme.CYAN, 0.14),
@@ -337,7 +343,6 @@ class JarvisApp:
             return
         self.input.value = ""
         self.busy = True
-        self._cancel_event.clear()
         self.send_button.visible = False
         self.stop_button.visible = True
         self.chat.controls.append(self._bubble(text, user=True))
@@ -345,10 +350,11 @@ class JarvisApp:
         await self._respond(text)
 
     def _stop(self, event: ft.ControlEvent | None = None) -> None:
+        """Libera a tela quando o modelo/rede demora (antes ficava preso em 'Pensando...')."""
         if not self.busy:
             return
         self._cancel_event.set()
-        self.status.value = "Cancelando..."
+        self.status.value = "Parando..."
         self.stop_button.disabled = True
         self.page.run_task(self._update)
 
@@ -412,17 +418,35 @@ class JarvisApp:
         self.progress.visible = True
         self.nucleo.set_state("processing")
         await self._update()
+        # O agente trabalha numa CÓPIA do histórico. Se o usuário cancelar, a thread antiga
+        # pode terminar depois; assim ela nunca mexe no histórico de uma conversa nova.
+        working = list(self.history)
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        self.agent = self._new_agent(cancel_event)
+        task = asyncio.ensure_future(asyncio.to_thread(self.agent.run, working, text))
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         try:
-            answer = await asyncio.to_thread(self.agent.run, self.history, text)
-            if self._cancel_event.is_set() or not answer:
+            while not task.done():
+                if cancel_event.is_set():
+                    self.chat.controls.append(self._chip("Cancelado.", ok=False))
+                    return
+                await asyncio.sleep(0.2)
+            try:
+                answer = task.result()
+            finally:
+                self.history[:] = working
+            if cancel_event.is_set():
+                self.chat.controls.append(self._chip("Cancelado.", ok=False))
+            elif not answer:
                 self.chat.controls.append(self._chip("Tarefa cancelada.", ok=False))
             else:
                 self.chat.controls.append(self._bubble(answer))
-            self.nucleo.set_state("responding")
-            self.nucleo.feed(1.0)
-            self._save_session()
-            if answer and self.config.speak_replies:
-                await asyncio.to_thread(self.speak, answer)
+                self.nucleo.set_state("responding")
+                self.nucleo.feed(1.0)
+                self._save_session()
+                if self.config.speak_replies:
+                    await asyncio.to_thread(self.speak, answer)
         except LLMError as exc:
             message = str(exc)
             if "429" in message or "rate limit" in message.lower():
@@ -455,8 +479,10 @@ class JarvisApp:
             self.nucleo.set_state("idle")
             await self._update()
 
-    def _emit(self, kind: str, payload: dict[str, Any]) -> None:
+    def _emit(self, kind: str, payload: dict[str, Any], cancel_event: threading.Event | None = None) -> None:
         """Callback do Agent (roda na thread do agente)."""
+        if cancel_event is not None and cancel_event.is_set():
+            return  # execução cancelada: não escreve mais nada na tela
         async def apply() -> None:
             if kind == "status":
                 self.status.value = str(payload.get("text") or "")
@@ -1064,7 +1090,7 @@ class JarvisApp:
 
     async def _check_updates_startup(self) -> None:
         config = self.config
-        if not config.update_enabled or not config.update_check_on_start or not config.github_token:
+        if not config.update_enabled or not config.update_check_on_start:
             return
         await self.check_update()
 

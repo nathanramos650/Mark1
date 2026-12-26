@@ -76,5 +76,37 @@ class TestRetryPolicy(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
 
 
+class TestNoToolsFallback(unittest.TestCase):
+    PROVIDER = {"kind": "openai", "id": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+                "api_key": "k", "model": "x/modelo-sem-tools:free"}
+
+    def setUp(self) -> None:
+        llm._NO_TOOLS_MODELS.clear()
+
+    def test_model_without_tool_support_still_answers_and_is_remembered(self) -> None:
+        payloads: list[dict] = []
+
+        def fake_post(url, payload, headers, timeout=180):
+            payloads.append(dict(payload))
+            if "tools" in payload:
+                raise llm.LLMError("HTTP 404: No endpoints found that support tool use.")
+            return {"choices": [{"message": {"content": "oi!"}}]}
+
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+        with patch.object(llm, "_post", side_effect=fake_post):
+            first = llm.chat(self.PROVIDER, [{"role": "user", "content": "oi"}], tools=tools)
+            second = llm.chat(self.PROVIDER, [{"role": "user", "content": "oi"}], tools=tools)
+        self.assertIn("oi!", first.text)
+        self.assertIn("não suporta ferramentas", first.text)
+        self.assertEqual(len(payloads), 3)           # 2 na primeira vez, 1 na segunda (sem repetir o erro)
+        self.assertNotIn("tools", payloads[2])
+        self.assertIn("oi!", second.text)
+
+    def test_unrelated_errors_still_raise(self) -> None:
+        with patch.object(llm, "_post", side_effect=llm.LLMError("HTTP 401: invalid key")):
+            with self.assertRaises(llm.LLMError):
+                llm.chat(self.PROVIDER, [{"role": "user", "content": "oi"}], tools=[{"type": "function"}])
+
+
 if __name__ == "__main__":
     unittest.main()
