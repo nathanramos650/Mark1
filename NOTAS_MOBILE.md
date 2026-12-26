@@ -51,8 +51,9 @@ verificação e a preparação do push.
 ## Pendente — ÚLTIMA COISA A RETOMAR (abrir apps no Android)
 
 Relato do usuário após instalar a v1.0.4: "eu peço pra abrir app e não funciona; pedi pra
-abrir alguns e precisa de permissão, não dá certo". Ficou para outro dia; **não alterar código
-agora**. Diagnóstico já feito para não repetir pesquisa:
+abrir alguns e precisa de permissão, não dá certo". Exemplo concreto: **pediu para abrir a
+câmera, com permissão de câmera já concedida, e não abriu**. Ficou para outro dia; **não
+alterar código agora, só anotar**. Diagnóstico já feito para não repetir pesquisa:
 
 - O APK v1.0.4 tem `targetSdkVersion=35`, permissões de câmera/microfone/localização/storage e
   `<queries>` **apenas** para `GET_CONTENT */*` (não declara `VIEW https` nem pacotes).
@@ -71,6 +72,13 @@ agora**. Diagnóstico já feito para não repetir pesquisa:
   `market://launch?id=<package>` (Google Play), mas depende do Play Store e, em devices sem
   Play Services falha. A solução robusta exigiria plugin nativo Android
   (`PackageManager.getLaunchIntentForPackage`) ou declarar `<queries>` de `VIEW` no build.
+- Caso da câmera (exemplo confirmado): `open_app("câmera")` resolve para `com.android.camera2`,
+  que **não tem entrada em `_APP_LINKS`**, então cai no `intent:#Intent;package=...;end` que
+  falha. Além disso cada fabricante usa um pacote diferente (Samsung `com.sec.android.app.camera`,
+  Xiaomi `com.android.camera`, Pixel `com.google.android.GoogleCamera`, etc.), e o botão 📷 da
+  interface usa `intent:#Intent;action=android.media.action.IMAGE_CAPTURE;end`, também não
+  resolvido por `ACTION_VIEW`. Ter a permissão `CAMERA` concedida **não ajuda a abrir o app**
+  (ela é para captura via plugin, não para lançar a activity).
 - Ao retomar: pedir ao usuário **quais apps** e a **mensagem exata / `jarvis_mobile.log`**;
   ampliar o catálogo (TikTok, Uber, iFood, Discord, X, LinkedIn, Mercado Livre, bancos, etc.),
   aceitar nome de pacote explícito (`com.empresa.app`), revisar se a whitelist está marcada e
