@@ -96,3 +96,57 @@ alterar código agora, só anotar**. Diagnóstico já feito para não repetir pe
   ampliar o catálogo (TikTok, Uber, iFood, Discord, X, LinkedIn, Mercado Livre, bancos, etc.),
   aceitar nome de pacote explícito (`com.empresa.app`), revisar se a whitelist está marcada e
   considerar fallback `market://launch?id=` + `<queries>` no `flet build apk`.
+
+### Pesquisa feita — melhor forma de implementar (para outra dia, NÃO fazer agora)
+
+Fontes: Android Developers (package visibility / `<queries>` / `getLaunchIntentForPackage`),
+código do `flet_cli` 0.28.3 e do `flet-build-template` v0.28.3, `url_launcher` Android.
+
+1. **Fato importante do Android:** `startActivity` com intent explícito **funciona mesmo sem
+   `<queries>`** ("You can start another app's activity using either an implicit or explicit
+   intent regardless of whether that app is visible to your app"). `<queries>` só é necessário
+   para **listar/consultar** os apps instalados. Não precisa `QUERY_ALL_PACKAGES` (política
+   restritiva da Google Play); basta o `<queries>` mínimo de launcher:
+   ```xml
+   <queries>
+     <intent>
+       <action android:name="android.intent.action.MAIN" />
+       <category android:name="android.intent.category.LAUNCHER" />
+     </intent>
+   </queries>
+   ```
+2. **O Flet 0.28.3 não tem API Python para `PackageManager` nem MethodChannel arbitrário.**
+   O `flet_cli` 0.28.3 aceita `--template <dir>` (cookiecutter) e o template v0.28.3 tem
+   `MainActivity.kt` vazio (`class MainActivity: FlutterActivity()`) e `AndroidManifest.xml`
+   editável. Ou seja, dá para injetar código nativo **via template de build customizado**
+   (cópia local do `flet-build-template` v0.28.3, passada por `--template` no `gerar_apk.bat`
+   e no CI).
+3. **Ponte mais simples e robusta (sem MethodChannel):** Activity própria exportada no app,
+   acionada pelo próprio `page.launch_url(..., web_window_name="_blank")` que já funciona:
+   - `<activity android:name=".JarvisBridgeActivity" android:exported="true">` com
+     `<intent-filter><action ACTION_VIEW/><category DEFAULT/><data android:scheme="jarvis"
+     android:host="bridge"/></intent-filter>`.
+   - `jarvis://bridge?action=open&package=<pkg>` → `getLaunchIntentForPackage(pkg)` (fallback
+     `getLaunchIntentSenderForPackage` no Android 12+) → `startActivity(...)` → `finish()`.
+     Resolve **câmera de qualquer fabricante**, apps fora do catálogo e pacotes explícitos.
+   - `jarvis://bridge?action=scan` → `queryIntentActivities(MAIN/LAUNCHER)` grava
+     `installed_apps.json` em `filesDir` (mesmo UID do processo Python do Flet, sem permissão
+     extra); Python lê esse arquivo para popular "Scanear apps" e a whitelist em Ajustes.
+   - `jarvis://bridge?action=settings&package=<pkg>` → `ACTION_APPLICATION_DETAILS_SETTINGS`
+     (tela de Permissões do Android para o usuário liberar o que o sistema exige).
+   - Vantagem: não depende de Play Store, não depende de `QUERY_ALL_PACKAGES`, não depende de
+     ponte WebSocket/MethodChannel e funciona com o Flet 0.28.3 atual.
+4. **Sobre "conceder permissão":** nenhum app pode conceder permissões de outro/app em nome do
+   usuário. O que dá para fazer: pedir `CAMERA`/`RECORD_AUDIO`/`LOCATION`/`PHOTOS` via
+   `PermissionHandler` (já existe), abrir a tela de Permissões do sistema (`action=settings`
+   acima) e, se necessário, `ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` / otimização de
+   bateria. A whitelist de apps continua sendo controle interno do Jarvis.
+5. **Alternativa mais fraca (só se não quiser template customizado):**
+   `market://launch?id=<pkg>` via `launch_url` usa o Google Play para abrir o app, mas falha
+   sem Play Services / Instant Apps desativado e pode abrir a página da loja em vez do app.
+6. **Plano de implementação futura:** (a) commitar template customizado v0.28.3 com
+   `JarvisBridgeActivity.kt` + `<queries>` launcher; (b) passar `--template` no `gerar_apk.bat`
+   e CI; (c) `jarvis_mobile/android_bridge.py` (só ativo no Android, usa `_launch` + lê
+   `installed_apps.json`); (d) botão "Scanear apps" em Ajustes + whitelist dinâmica;
+   (e) `open_app` usa `jarvis://bridge?action=open&package=...` e câmera detectada pelo
+   pacote real; (f) testes com mocks sem Android.
