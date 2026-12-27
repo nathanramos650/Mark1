@@ -25,22 +25,31 @@ Versão Flet do Jarvis com ferramentas nativas do celular. O código-fonte fica 
 - **Arquivos**: listar, buscar (ignora acentos), criar pastas, ler, escrever, mover e
   excluir para a lixeira do Jarvis. Pastas: `downloads`, `documentos`, `imagens`,
   `musicas`, `videos` e `app` (espaço privado).
-- **Apps**: abrir WhatsApp, YouTube, Maps, Gmail, Chrome, loja etc. por links que o Android
-  entrega ao app instalado. Em **Ajustes > Apps que o Jarvis pode abrir** você escolhe quais
-  apps o assistente tem permissão para abrir (botões "Todos" / "Nenhum" e uma chave por app).
-  Apps desmarcados são bloqueados e o Jarvis avisa em vez de fingir que abriu.
+- **Apps**: abre qualquer app instalado pela ponte nativa `jarvis://bridge` (Activity Kotlin
+  injetada via `android_template/`), usando `getLaunchIntentForPackage` — resolve a câmera de
+  qualquer fabricante, apps fora do catálogo e nomes de pacote explícitos (`com.empresa.app`),
+  sem Play Store nem `QUERY_ALL_PACKAGES`. Em **Ajustes > Apps que o Jarvis pode abrir**, toque
+  em **Scanear apps** para listar os apps realmente instalados, marque os liberados (botões
+  "Todos" / "Nenhum" e uma chave por app) e use o ícone ⚙️ ao lado de cada app para abrir a
+  tela de Permissões do Android. Apps desmarcados são bloqueados e o Jarvis avisa em vez de
+  fingir que abriu. Catálogo ampliado (TikTok, Uber, iFood, Discord, X, LinkedIn, Mercado
+  Livre, bancos etc.), com fallback para links diretos e `market://launch`.
 - **Internet**: pesquisar (resultados em texto), ler páginas, abrir links, baixar arquivos.
 - **Câmera/fotos**: botão da câmera abre o app de foto; botão de galeria anexa a imagem.
-- **Localização** e **lembretes** (timer).
+- **Localização** e **lembretes** (timer): agendados no `AlarmManager` nativo, disparam mesmo
+  com o Jarvis em segundo plano ou o celular bloqueado.
+- **Segundo plano**: serviço em primeiro plano (`JarvisForegroundService`) com notificação
+  persistente mantém o Jarvis vivo ao trocar de app ou bloquear a tela; opção "Manter Jarvis
+  em segundo plano" em Ajustes, com restauração automática após reinício ou atualização do APK.
 
 ## O que NÃO funciona no celular
 
 - Ferramentas exclusivas do Windows (desligar o PC, brilho, PowerShell, janelas, lixeira
   do Windows). Elas continuam no app desktop.
-- **Wake word em segundo plano** (como “Ok Google” com a tela desligada): o Flet não
-  fornece um motor de detecção contínua nem serviço em background. A palavra “Jarvis”
-  funciona enquanto o app está aberto (modo escuta/fala). Para ativação em segundo plano
-  seria preciso um plugin Android nativo com modelo de wake word.
+- **Wake word em segundo plano** (como “Ok Google” com a tela desligada): a palavra “Jarvis”
+  funciona enquanto o app está aberto (modo escuta/fala). O serviço em primeiro plano mantém
+  o processo vivo e os lembretes funcionam em segundo plano, mas a detecção contínua de voz
+  exigiria um motor de wake word nativo (não incluído).
 
 ## Gerando o APK
 
@@ -59,8 +68,9 @@ gerar_apk.bat
 ```
 
 O script monta uma pasta temporária (`build\mobile_app`) com um `requirements.txt` só
-do celular — sem `flet-desktop`, `pygame`, `psutil` etc., que não existem para Android —
-e depois copia o APK para **`build\apk\JarvisMobile.apk`**.
+do celular — sem `flet-desktop`, `pygame`, `psutil` etc., que não existem para Android —,
+usa o template customizado `android_template/` (bootstrap Flutter 0.28.3 + ponte nativa
+Kotlin) via `--template` e depois copia o APK para **`build\apk\JarvisMobile.apk`**.
 
 O APK sai em `build\apk\JarvisMobile.apk` (pacote `com.jarvis.app`, versão lida de
 `jarvis/version.py`, atualmente `1.0.4`). Tanto o script local quanto o GitHub usam
@@ -72,10 +82,14 @@ ou use `adb install build\apk\JarvisMobile.apk`.
 
 ## Permissões
 
-Ao usar pela primeira vez, permita **Microfone**, **Localização** e **Fotos**. Se negar,
-as funções correspondentes avisam que não estão disponíveis. Em Android 11+, o acesso a
-arquivos de outras pastas é limitado pelo sistema; use o botão de anexar (FilePicker)
-quando o sistema pedir acesso a um arquivo específico.
+Ao usar pela primeira vez, permita **Microfone**, **Localização**, **Fotos** e
+**Notificações** (botão "Pedir permissões" em Ajustes). Para o Jarvis continuar ativo e
+avisar lembretes com a tela bloqueada, use **"Permissões no Android"** e desative a
+otimização de bateria do Jarvis. O ícone ⚙️ ao lado de cada app em Ajustes abre a tela de
+Permissões do Android daquele app. Se negar, as funções correspondentes avisam que não
+estão disponíveis. Em Android 11+, o acesso a arquivos de outras pastas é limitado pelo
+sistema; use o botão de anexar (FilePicker) quando o sistema pedir acesso a um arquivo
+específico.
 
 ## Configuração
 
@@ -92,15 +106,19 @@ Abra **Ajustes** no app e informe:
 - **Falar respostas**: liga a voz nas respostas.
 - **Voz por microfone**: a transcrição usa o provedor ativo quando compatível e,
   se falhar, tenta OpenAI/Groq (quando há chave salva). Sem nenhum desses, use o teclado.
-- **Apps que o Jarvis pode abrir**: marque/desmarque os apps liberados para o assistente e
-  toque em **Salvar**.
+- **Apps que o Jarvis pode abrir**: toque em **Scanear apps**, marque/desmarque os apps
+  liberados para o assistente e toque em **Salvar**. O ícone ⚙️ abre as permissões do app
+  no Android.
+- **Manter Jarvis em segundo plano** (ativado por padrão): inicia o serviço em primeiro
+  plano com notificação persistente; ao desativar, o serviço para imediatamente.
 - **Atualizações via GitHub**: não exigem token em repositório público; em repositório privado,
   informe o token. Na verificação ao abrir, sem token o app não consulta a API.
 - **Modelos sem ferramentas**: se o modelo escolhido (comum entre os `:free` do OpenRouter)
   não suporta chamadas de ferramenta, o Jarvis avisa uma vez e continua só conversando, em vez
   de travar com erro. Para abrir apps ou mexer em arquivos, escolha outro modelo.
-- **Lembretes**: o aviso só aparece com o Jarvis aberto na tela; com o app em segundo plano ou
-  celular bloqueado o Android pode pausar o timer.
+- **Lembretes**: no Android o timer é agendado no `AlarmManager` e o aviso aparece mesmo com
+  o app em segundo plano ou celular bloqueado (desde que as Notificações estejam liberadas e
+  a otimização de bateria não bloqueie o Jarvis).
 
 ## Atualizando um APK já instalado
 

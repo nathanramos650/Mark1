@@ -1,0 +1,127 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- flet: permission   -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <!-- flet: end of permission   -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- flet: end of permission    -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- flet: end of permission    -->
+
+    <!-- flet: feature  -->
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <!-- flet: end of feature  -->
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <!-- flet: end of feature  -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- flet: end of feature  -->
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <!-- flet: end of feature  -->
+    <uses-feature android:name="android.hardware.camera.front" android:required="false" />
+    <!-- flet: end of feature  -->
+    <uses-feature android:name="android.hardware.camera.external" android:required="false" />
+    <!-- flet: end of feature  -->
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <!-- flet: end of feature  -->
+    <uses-feature android:name="android.hardware.location.network" android:required="false" />
+    <!-- flet: end of feature  -->
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <!-- flet: end of feature  -->
+
+    <!-- flet: queries  -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+    <!-- flet: end of queries   -->
+
+    <application
+        android:label="Jarvis"
+        android:name="${applicationName}"
+        android:enableOnBackInvokedCallback="true"
+        android:icon="@mipmap/ic_launcher">
+        <!-- flet: meta-data  -->
+        <meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false" />
+        <!-- flet: end of meta-data  -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/LaunchTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
+            <!-- Specifies an Android theme to apply to this Activity as soon as
+                 the Android process has started. This theme is visible to the user
+                 while the Flutter UI initializes. After that, this theme continues
+                 to determine the Window background behind the Flutter UI. -->
+            <meta-data
+                android:name="io.flutter.embedding.android.NormalTheme"
+                android:resource="@style/NormalTheme"
+            />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />   <!-- Google TV -->
+            </intent-filter>
+            <!-- flet: deep linking  -->
+        </activity>
+
+        <!-- Ponte nativa do Jarvis: abre apps por pacote, scanear apps instalados
+             e abrir tela de permissões do sistema. Acessado via jarvis://bridge -->
+        <activity
+            android:name=".JarvisBridgeActivity"
+            android:exported="true"
+            android:theme="@style/NormalTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="jarvis" android:host="bridge" />
+            </intent-filter>
+        </activity>
+
+        <!-- Serviço em primeiro plano: mantém o Jarvis vivo quando o app sai da tela -->
+        <service
+            android:name=".JarvisForegroundService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
+
+        <!-- Lembretes/timers agendados no AlarmManager -->
+        <receiver android:name=".JarvisAlarmReceiver" android:exported="false" />
+
+        <!-- Restaura o serviço após reinício ou atualização do APK -->
+        <receiver android:name=".JarvisBootReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Don't delete the meta-data below.
+             This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+    </application>
+</manifest>

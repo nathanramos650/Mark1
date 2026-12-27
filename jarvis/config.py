@@ -208,6 +208,7 @@ class Config:
 
     # -- Android: lista de apps que o agente pode abrir (None = todos) -----
     mobile_allowed_apps: list[str] | None = None
+    mobile_foreground_service: bool = True
 
     # -- atualizações via GitHub (repositório privado exige token) ----------
     github_repo: str = "nathanramos650/Mark1"
@@ -259,6 +260,7 @@ class Config:
             "fish_audio_model": self.fish_audio_model,
             "first_run_done": self.first_run_done,
             "mobile_allowed_apps": self.mobile_allowed_apps,
+            "mobile_foreground_service": self.mobile_foreground_service,
             "github_repo": self.github_repo,
             "github_token": self.github_token,
             "update_enabled": self.update_enabled,

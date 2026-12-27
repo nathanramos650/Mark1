@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import threading
 import traceback
@@ -20,6 +21,10 @@ from jarvis.ui import theme
 from jarvis.core.sessions import load_sessions, new_session, save_sessions, title_from
 
 from . import paths
+from .android_bridge import (
+    find_camera_package, launch_bridge, open_app_settings, read_installed_apps,
+    start_foreground_service, stop_foreground_service,
+)
 from .nucleo import create_nucleo
 from .policy import known_apps
 from .prompt import system_prompt
@@ -637,8 +642,12 @@ class JarvisApp:
             register_camera_path(files[0].path)
 
     async def open_camera(self, event: ft.ControlEvent) -> None:
-        self._launch("intent:#Intent;action=android.media.action.IMAGE_CAPTURE;end")
-        self.status.value = "Abra a Galeria (🖼) para anexar a foto tirada."
+        camera_package = find_camera_package()
+        if camera_package and launch_bridge("open", package=camera_package, page=self.page):
+            self.status.value = "Abrindo a câmera..."
+        else:
+            self._launch("intent:#Intent;action=android.media.action.IMAGE_CAPTURE;end")
+            self.status.value = "Abra a Galeria (🖼) para anexar a foto tirada."
         await self._update()
 
     # ------------------------------------------------------------------
@@ -722,38 +731,104 @@ class JarvisApp:
     # Configurações
     # ------------------------------------------------------------------
     def _build_allowed_apps(self) -> ft.ExpansionTile:
-        """Seleção de quais apps o assistente tem permissão para abrir."""
+        """Seleção de quais apps o assistente tem permissão para abrir.
+
+        Lista os apps escaneados na ponte nativa (installed_apps.json) e, como
+        fallback, o catálogo fixo (known_apps). O usuário marca em Ajustes
+        quais apps o Jarvis pode abrir.
+        """
         allowed = getattr(self.config, "mobile_allowed_apps", None)
         tokens = {paths._normalize(item) for item in (allowed or []) if isinstance(item, str)}
         self.app_switches: dict[str, ft.Switch] = {}
+        self.scan_status = ft.Text("", size=11, color=theme.MUTED)
+
         rows: list[ft.Control] = [
             ft.Row(
                 [
                     self._secondary("Todos", on_click=self._select_all_apps),
                     self._secondary("Nenhum", on_click=self._select_no_apps),
+                    self._secondary("Scanear apps", Icons.SEARCH, self._scan_apps),
                 ]
-            )
+            ),
+            self.scan_status,
         ]
+
+        # Apps escaneados (ponte nativa) primeiro; depois o catálogo fixo que
+        # ainda não apareceu, para não duplicar.
+        scanned = read_installed_apps()
+        apps_map: dict[str, str] = dict(scanned)
         for package, label in known_apps():
-            checked = allowed is None or paths._normalize(package) in tokens or paths._normalize(label) in tokens
+            if package not in apps_map:
+                apps_map[package] = label
+
+        for package, label in sorted(apps_map.items(), key=lambda item: item[1].lower()):
+            checked = (
+                allowed is None
+                or paths._normalize(package) in tokens
+                or paths._normalize(label) in tokens
+            )
             switch = ft.Switch(
                 label=label, value=checked,
                 active_color=theme.ACCENT, active_track_color=theme.SURFACE_2,
             )
             self.app_switches[package] = switch
-            rows.append(switch)
+            rows.append(
+                ft.Row(
+                    [
+                        switch,
+                        ft.IconButton(
+                            icon=Icons.SETTINGS_OUTLINED,
+                            icon_size=16,
+                            tooltip=f"Permissões do Android: {label}",
+                            on_click=functools.partial(self._open_app_settings, package),
+                        ),
+                    ],
+                    spacing=0,
+                )
+            )
+
         return ft.ExpansionTile(
             title=ft.Text(
                 "Apps que o Jarvis pode abrir", size=14,
                 weight=ft.FontWeight.W_600, color=theme.CYAN,
             ),
             subtitle=ft.Text(
-                "Desmarque os apps que o assistente não deve abrir.", size=11, color=theme.DIM,
+                "Use 'Scanear apps' para listar os apps instalados no celular e "
+                "marque os que o assistente pode abrir.", size=11, color=theme.DIM,
             ),
             controls=[ft.Column(rows, spacing=2)],
             tile_padding=ft.padding.symmetric(horizontal=8, vertical=4),
             controls_padding=ft.padding.symmetric(horizontal=8),
         )
+
+    async def _open_app_settings(
+        self, package: str = "com.jarvis.app", event: ft.ControlEvent | None = None
+    ) -> None:
+        """Abre a tela de Permissões do Android para o pacote informado."""
+        ok = open_app_settings(package, page=self.page)
+        self.scan_status.value = (
+            "Abrindo Permissões no Android..."
+            if ok else "A ponte nativa só funciona no APK do Android."
+        )
+        await self._update()
+
+    async def _scan_apps(self, event: ft.ControlEvent | None = None) -> None:
+        """Pede à ponte nativa para escanear apps instalados no celular."""
+        self.scan_status.value = "Escaneando apps instalados..."
+        await self._update()
+        try:
+            ok = launch_bridge("scan", page=self.page)
+            if not ok:
+                self.scan_status.value = (
+                    "A ponte nativa só funciona no APK do Android. "
+                    "No PC não é possível escanear."
+                )
+            else:
+                self.scan_status.value = "Solicitação de envio feita. Abra de novo Ajustes para ver a lista atualizada."
+        except Exception as exc:
+            logger.warning("Falha ao escanear apps", exc_info=True)
+            self.scan_status.value = f"Falha ao escanear: {exc}"
+        await self._update()
 
     def _select_all_apps(self, event: ft.ControlEvent | None = None) -> None:
         for switch in self.app_switches.values():
@@ -804,6 +879,11 @@ class JarvisApp:
             label="Falar respostas", value=bool(self.config.speak_replies),
             active_color=theme.ACCENT, active_track_color=theme.SURFACE_2,
         )
+        self.foreground_switch = ft.Switch(
+            label="Manter Jarvis em segundo plano",
+            value=bool(getattr(self.config, "mobile_foreground_service", True)),
+            active_color=theme.ACCENT, active_track_color=theme.SURFACE_2,
+        )
         self.update_repo_field = self._field(
             "Repositório GitHub", self.config.github_repo or "nathanramos650/Mark1"
         )
@@ -832,6 +912,7 @@ class JarvisApp:
                 self.key_input,
                 self.fish_input,
                 self.speak_switch,
+                self.foreground_switch,
                 divider,
                 ft.Text("Atualizações via GitHub", size=14, weight=ft.FontWeight.W_600, color=theme.CYAN),
                 self.update_repo_field,
@@ -851,12 +932,19 @@ class JarvisApp:
                     self._secondary("Testar conexão", Icons.WIFI, self.test_connection),
                 ]),
                 ft.Row([
-                    self._secondary("Permissões", Icons.SECURITY, self.ask_permissions),
+                    self._secondary("Pedir permissões", Icons.SECURITY, self.ask_permissions),
+                    self._secondary(
+                        "Permissões no Android", Icons.SETTINGS,
+                        functools.partial(self._open_app_settings, "com.jarvis.app"),
+                    ),
+                ]),
+                ft.Row([
                     self._secondary("Testar voz", Icons.VOLUME_UP, self.test_voice),
                 ]),
                 self.settings_status,
                 ft.Text(
-                    "Dica: permita Microfone, Localização e Fotos quando o sistema pedir.",
+                    "Dica: permita Microfone, Localização, Notificações e Fotos; "
+                    "para lembretes em segundo plano, desative a otimização de bateria do Jarvis.",
                     size=12, color=theme.DIM,
                 ),
             ],
@@ -935,6 +1023,11 @@ class JarvisApp:
         entry["api_key"] = self.key_input.value or ""
         self.config.fish_audio_api_key = self.fish_input.value or ""
         self.config.speak_replies = bool(self.speak_switch.value)
+        foreground_enabled = bool(self.foreground_switch.value)
+        foreground_changed = (
+            getattr(self.config, "mobile_foreground_service", True) != foreground_enabled
+        )
+        self.config.mobile_foreground_service = foreground_enabled
         self.config.github_repo = (self.update_repo_field.value or "").strip() or "nathanramos650/Mark1"
         self.config.github_token = (self.update_token_field.value or "").strip()
         self.config.update_enabled = bool(self.update_switch.value)
@@ -944,6 +1037,11 @@ class JarvisApp:
         ]
         try:
             self.config.save()
+            if foreground_changed:
+                if foreground_enabled:
+                    start_foreground_service(page=self.page)
+                else:
+                    stop_foreground_service(page=self.page)
             self.settings_status.value = (
                 "Configurações salvas. "
                 f"({len(self.config.mobile_allowed_apps)} app(s) permitido(s).)"
@@ -974,13 +1072,17 @@ class JarvisApp:
             if self.permissions is None:
                 self.permissions = ft.PermissionHandler()
                 self._attach(self.permissions)
-            for permission in (
-                getattr(ft.PermissionType, "MICROPHONE", None),
-                getattr(ft.PermissionType, "LOCATION", None),
-                getattr(ft.PermissionType, "PHOTOS", None),
+            for name in (
+                "MICROPHONE", "LOCATION", "PHOTOS", "NOTIFICATION",
+                "IGNORE_BATTERY_OPTIMIZATIONS",
             ):
-                if permission is not None:
+                permission = getattr(ft.PermissionType, name, None)
+                if permission is None:
+                    continue
+                try:
                     await self._invoke(self.permissions, "request_permission", permission)
+                except Exception:
+                    logger.info("Permissão %s indisponível neste Android", name, exc_info=True)
             self.settings_status.value = "Permissões solicitadas."
         except Exception:
             logger.warning("Falha ao pedir permissões", exc_info=True)
@@ -1140,6 +1242,10 @@ class JarvisApp:
         )
         self.nucleo.start()
         self.page.run_task(self._check_updates_startup)
+        # Mantém o Jarvis vivo em segundo plano quando o usuário abre outro app
+        # ou bloqueia o celular (serviço em primeiro plano com notificação).
+        if getattr(self.config, "mobile_foreground_service", True):
+            start_foreground_service(page=self.page)
 
 
 def main(page: ft.Page) -> None:

@@ -37,8 +37,12 @@ class MobileCase(unittest.TestCase):
             "USERPROFILE": str(self.base / "home"),
         })
         self._env.start()
+        # Cada teste começa sem página/callback de runtime (evita vazamento entre testes).
+        self._runtime = patch.multiple(runtime, page=None, launch_fn=None)
+        self._runtime.start()
 
     def tearDown(self) -> None:
+        self._runtime.stop()
         self._env.stop()
         self._tmp.cleanup()
 
@@ -106,6 +110,72 @@ class TestPrivateRoot(MobileCase):
 
 
 class TestOpenAndApps(MobileCase):
+    def test_camera_package_is_found_in_scanned_apps(self) -> None:
+        from jarvis_mobile.android_bridge import find_camera_package
+        apps = {
+            "com.android.chrome": "Chrome",
+            "com.example.camera": "Câmera",
+        }
+        self.assertEqual(find_camera_package(apps), "com.example.camera")
+
+    def test_open_camera_uses_native_bridge_when_camera_is_scanned(self) -> None:
+        app = JarvisApp.__new__(JarvisApp)
+        app.page = MagicMock()
+        app.status = MagicMock(value="")
+        app._update = MagicMock(side_effect=lambda: asyncio.sleep(0))
+        app._launch = MagicMock()
+        with patch("jarvis_mobile.app.find_camera_package", return_value="com.example.camera"), patch(
+            "jarvis_mobile.app.launch_bridge", return_value=True
+        ) as bridge:
+            asyncio.run(app.open_camera(None))
+        bridge.assert_called_once_with("open", package="com.example.camera", page=app.page)
+        app._launch.assert_not_called()
+
+    def test_open_app_accepts_explicit_package(self) -> None:
+        from jarvis_mobile.tools import _resolve_package
+        self.assertEqual(_resolve_package("com.empresa.app"), "com.empresa.app")
+        self.assertEqual(_resolve_package("br.com.banco.meu"), "br.com.banco.meu")
+        self.assertIsNone(_resolve_package("nao é pacote!"))
+
+    def test_expanded_catalog_resolves_popular_apps(self) -> None:
+        from jarvis_mobile.tools import _resolve_package
+        for name, package in (
+            ("tiktok", "com.zhiliaoapp.musically"),
+            ("uber", "com.ubercab"),
+            ("ifood", "br.com.ifood"),
+            ("discord", "com.discord"),
+            ("x", "com.twitter.android"),
+            ("linkedin", "com.linkedin.android"),
+            ("mercado livre", "com.mercadolibre"),
+            ("nubank", "com.nubank"),
+        ):
+            self.assertEqual(_resolve_package(name), package)
+
+    def test_bridge_url_encodes_params(self) -> None:
+        from jarvis_mobile.android_bridge import bridge_url
+        url = bridge_url("alarm", params={"seconds": 30, "message": "Hora de sair & ir!"})
+        self.assertTrue(url.startswith("jarvis://bridge?action=alarm&"))
+        self.assertIn("seconds=30", url)
+        self.assertIn("message=Hora+de+sair+%26+ir%21", url)
+        self.assertEqual(bridge_url("open", "com.whatsapp"),
+                         "jarvis://bridge?action=open&package=com.whatsapp")
+
+    def test_open_app_settings_uses_native_bridge(self) -> None:
+        with patch("jarvis_mobile.tools.launch_bridge", return_value=True) as bridge:
+            result = tools.execute("open_app_settings", {"name": "câmera"})
+        self.assertTrue(result.ok)
+        bridge.assert_called_once_with("settings", "com.android.camera2")
+
+    def test_open_app_uses_native_bridge_when_page_is_available(self) -> None:
+        page = MagicMock()
+        with patch.object(runtime, "page", page):
+            result = tools.execute("open_app", {"name": "whatsapp"})
+        self.assertTrue(result.ok)
+        page.launch_url.assert_called_once_with(
+            "jarvis://bridge?action=open&package=com.whatsapp",
+            web_window_name="_blank",
+        )
+
     def test_open_app_never_sends_intent_url_first(self) -> None:
         urls: list[str] = []
         with patch.object(runtime, "launch_fn", lambda url: urls.append(url) or True):
@@ -382,6 +452,73 @@ class TestTimerHonesty(MobileCase):
             result = tools.execute("set_timer", {"seconds": 5, "message": "teste"})
         self.assertTrue(result.ok)
         self.assertIn("aberto", result.content)
+
+    def test_timer_uses_native_alarm_on_android(self) -> None:
+        with patch.object(tools, "is_android", return_value=True), patch.object(
+            tools, "schedule_alarm", return_value=True
+        ) as alarm, patch.object(tools.threading, "Timer") as timer:
+            result = tools.execute("set_timer", {"seconds": 5, "message": "teste"})
+        self.assertTrue(result.ok)
+        self.assertIn("segundo plano", result.content)
+        alarm.assert_called_once_with(5, "⏰ teste", runtime.page)
+        timer.assert_not_called()
+
+    def test_scan_apps_and_settings_buttons_call_native_bridge(self) -> None:
+        app = JarvisApp(MagicMock())
+        app.page = MagicMock()
+        with patch("jarvis_mobile.app.launch_bridge", return_value=True) as scan, patch(
+            "jarvis_mobile.app.open_app_settings", return_value=True
+        ) as settings:
+            asyncio.run(app._scan_apps(None))
+            asyncio.run(app._open_app_settings("com.whatsapp", None))
+        scan.assert_called_once_with("scan", page=app.page)
+        settings.assert_called_once_with("com.whatsapp", page=app.page)
+
+    def test_settings_buttons_use_awaitable_callbacks(self) -> None:
+        import asyncio
+        app = JarvisApp(MagicMock())
+        settings_controls = list(app.settings_view.controls)
+        buttons = [c for row in settings_controls if isinstance(row, ft.Row)
+                   for c in row.controls if isinstance(c, ft.TextButton)]
+        perm_button = next(b for b in buttons if "Permissões no Android" in (b.text or ""))
+        self.assertTrue(asyncio.iscoroutinefunction(perm_button.on_click))
+        apps_tile = next(c for c in settings_controls if isinstance(c, ft.ExpansionTile)
+                         and "Apps que o Jarvis pode abrir" in (c.title.value or ""))
+        app_row = apps_tile.controls[0].controls[-1]
+        icon = next(c for c in app_row.controls if isinstance(c, ft.IconButton))
+        self.assertTrue(asyncio.iscoroutinefunction(icon.on_click))
+
+    def test_android_template_declares_native_bridge_and_permissions(self) -> None:
+        manifest = ROOT / "android_template/{{cookiecutter.out_dir}}/android/app/src/main/AndroidManifest.xml"
+        xml = manifest.read_text(encoding="utf-8")
+        for item in (
+            "android.permission.FOREGROUND_SERVICE",
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+            "android.permission.POST_NOTIFICATIONS",
+            "android.permission.RECEIVE_BOOT_COMPLETED",
+            "android:scheme=\"jarvis\" android:host=\"bridge\"",
+            ".JarvisBridgeActivity", ".JarvisForegroundService",
+            ".JarvisAlarmReceiver", ".JarvisBootReceiver",
+        ):
+            self.assertIn(item, xml)
+        kotlin_dir = ROOT / "android_template/{{cookiecutter.out_dir}}/android/app/src/main/kotlin/com/jarvis/app"
+        bridge = (kotlin_dir / "JarvisBridgeActivity.kt").read_text(encoding="utf-8")
+        for action in ("open", "scan", "settings", "start_service", "stop_service", "alarm"):
+            self.assertIn(f'"{action}"', bridge)
+
+    def test_foreground_service_toggle_starts_and_stops_native_service(self) -> None:
+        app = JarvisApp(MagicMock())
+        app.page = MagicMock()
+        with patch("jarvis_mobile.app.start_foreground_service") as start, patch(
+            "jarvis_mobile.app.stop_foreground_service"
+        ) as stop:
+            app.foreground_switch.value = False
+            asyncio.run(app.save_settings(None))
+            stop.assert_called_once_with(page=app.page)
+            start.assert_not_called()
+            app.foreground_switch.value = True
+            asyncio.run(app.save_settings(None))
+            start.assert_called_once_with(page=app.page)
 
 
 if __name__ == "__main__":

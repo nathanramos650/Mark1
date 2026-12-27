@@ -12,10 +12,8 @@ import fnmatch
 import ipaddress
 import socket
 import html
-import json
 import math
 import operator
-import os
 import re
 import shutil
 import sys
@@ -29,11 +27,11 @@ from urllib.parse import quote_plus, urlparse
 
 import requests
 
-from jarvis.config import Config
 from jarvis.tools.base import Tool, execute_tool, schema, tools_for
 
 from . import paths
-from .policy import _APP_LINKS, _PACKAGES, app_allowed
+from .android_bridge import is_android, launch_bridge, read_installed_apps, schedule_alarm
+from .policy import _APP_LINKS, _PACKAGES, APP_LABELS, app_allowed
 from .runtime import runtime
 
 REGISTRY: dict[str, Tool] = {}
@@ -764,55 +762,147 @@ def open_item(path: str) -> dict:
 
 @mobile_tool(
     "list_installed_apps",
-    "Lista aplicativos comuns do celular e seus nomes aceitos para abrir.",
+    "Lista aplicativos instalados no celular (após escanear em Ajustes) e os "
+    "apps conhecidos do Jarvis, com os nomes aceitos para abrir.",
     schema({}),
     label="Listar apps",
 )
 def list_installed_apps() -> dict:
-    names = sorted({key for key in _PACKAGES if " " not in key})
-    return {"ok": True, "message": "Apps conhecidos: " + ", ".join(names), "display": f"{len(names)} apps"}
+    scanned = read_installed_apps()
+    known = sorted({key for key in _PACKAGES if " " not in key})
+    if scanned:
+        names = sorted(
+            {*known, *{label.lower() for label in scanned.values()}, *scanned.keys()}
+        )
+        return {
+            "ok": True,
+            "message": (
+                "Apps instalados (escaneados): " + ", ".join(names) +
+                ".\nUse o nome do app ou o pacote (ex: com.whatsapp) para abrir."
+            ),
+            "display": f"{len(names)} apps",
+        }
+    return {"ok": True, "message": "Apps conhecidos: " + ", ".join(known), "display": f"{len(known)} apps"}
+
+
+_PACKAGE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$")
+
+
+def _resolve_package(name: str) -> str | None:
+    """Resolve o pacote Android a partir do nome informado pelo usuário.
+
+    Tenta: pacote explícito (com.empresa.app), catálogo fixo (_PACKAGES),
+    correspondência parcial e apps escaneados na ponte nativa
+    (installed_apps.json).
+    """
+    raw = (name or "").strip()
+    key = paths._normalize(name)
+    if not key:
+        return None
+    # Pacote informado diretamente (ex: com.whatsapp ou com.empresa.app).
+    if _PACKAGE_RE.fullmatch(raw):
+        return raw
+    if key in _PACKAGES.values():
+        return key
+    # Catálogo fixo por nome/alias.
+    package = _PACKAGES.get(key)
+    if package:
+        return package
+    # Correspondência parcial no catálogo fixo (só aliases com 4+ letras para
+    # não capturar nomes de pacotes ou palavras comuns por acidente).
+    for candidate, value in _PACKAGES.items():
+        if len(candidate) >= 4 and (candidate in key or key in candidate):
+            return value
+    # Apps escaneados: compara por pacote ou nome amigável.
+    scanned = read_installed_apps()
+    if key in scanned:
+        return key
+    for pkg, label in scanned.items():
+        norm_label = paths._normalize(label)
+        if norm_label == key or (len(key) >= 4 and (key in norm_label or norm_label in key)):
+            return pkg
+    return None
 
 
 @mobile_tool(
     "open_app",
     "Abre um aplicativo instalado no celular pelo nome (whatsapp, youtube, câmera, maps...), "
-    "desde que esteja marcado em Ajustes > Apps permitidos.",
-    schema({"name": {"type": "string", "description": "Nome do app."}}, ["name"]),
+    "desde que esteja marcado em Ajustes > Apps permitidos. Usa a ponte nativa do "
+    "Android, que resolve apps de qualquer fabricante e pacotes fora do catálogo fixo.",
+    schema({"name": {"type": "string", "description": "Nome do app ou pacote (ex: com.whatsapp)."}}, ["name"]),
     label="Abrir app",
 )
 def open_app(name: str) -> dict:
-    key = paths._normalize(name)
-    package = _PACKAGES.get(key)
+    package = _resolve_package(name)
     if not package:
-        for candidate, value in _PACKAGES.items():
-            if candidate in key or key in candidate:
-                package = value
-                break
-    if not package:
-        return {"ok": False, "message": f"Não conheço o app '{name}'. Diga o nome do pacote dele.", "display": "App desconhecido"}
-    if not app_allowed(package, name):
+        return {"ok": False, "message": f"Não conheço o app '{name}'. Escaneie os apps em Ajustes ou diga o nome do pacote dele.", "display": "App desconhecido"}
+
+    # Nome amigável para mostrar ao usuário (do escaneado ou do catálogo fixo).
+    scanned = read_installed_apps()
+    display_name = scanned.get(package) or APP_LABELS.get(package, name)
+
+    if not app_allowed(package, display_name):
         return {
             "ok": False,
             "message": (
-                f"Você não permitiu o Jarvis abrir {name}. "
-                "Marque esse app em Ajustes > Apps permitidos para liberar."
+                f"Você não permitiu o Jarvis abrir {display_name}. "
+                "Marque esse app em Ajustes > Apps permitidos para liberar, "
+                "ou use 'abrir permissões de <app>' para a tela do Android."
             ),
             "display": "App bloqueado",
         }
+    # 1. Ponte nativa: abre pelo pacote real (funciona com câmera de qualquer
+    #    fabricante e apps fora do catálogo fixo).
+    if launch_bridge("open", package):
+        return {
+            "ok": True,
+            "message": f"Abrindo {display_name}...",
+            "display": f"Abrindo: {display_name}",
+        }
+    # 2. Link direto que o Android entrega ao app instalado (ex: wa.me, geo:).
     link = _APP_LINKS.get(package)
     if link and runtime.launch(link):
         return {
             "ok": True,
-            "message": f"Pedi ao Android para abrir {name}. Se o app não estiver instalado, abre no navegador.",
-            "display": f"Abrindo: {name}",
+            "message": f"Pedi ao Android para abrir {display_name}. Se o app não estiver instalado, abre no navegador.",
+            "display": f"Abrindo: {display_name}",
         }
+    # 3. Google Play como último recurso (depende da Play Store).
+    if runtime.launch(f"market://launch?id={package}"):
+        return {"ok": True, "message": f"Tentando abrir {display_name} pela Play Store. Se nada abrir, toque no ícone do app.", "display": f"Abrindo: {display_name}"}
+    # 4. intent:#Intent (só o Chrome interpreta; pode falhar silenciosamente).
     if runtime.launch(f"intent:#Intent;package={package};end"):
-        return {"ok": True, "message": f"Tentei abrir {name}, mas o Android pode não permitir. Se nada abrir, abra pelo ícone.", "display": f"Abrindo: {name}"}
+        return {"ok": True, "message": f"Tentei abrir {display_name}, mas o Android pode não permitir. Se nada abrir, toque no ícone do app.", "display": f"Abrindo: {display_name}"}
     return {
         "ok": False,
-        "message": f"O Android não permite que o Jarvis abra {name} direto. Peça para o usuário abrir pelo ícone do app.",
+        "message": f"O Android não permite que o Jarvis abra {display_name} direto. Peça para o usuário abrir pelo ícone do app.",
         "display": "Não foi possível abrir",
     }
+
+
+@mobile_tool(
+    "open_app_settings",
+    "Abre a tela de Permissões do Android para um app (ou para o próprio Jarvis, "
+    "se nenhum nome for passado), para o usuário liberar o que o sistema exige.",
+    schema({"name": {"type": "string", "description": "Nome ou pacote do app (opcional; padrão: Jarvis)."}}),
+    label="Permissões de app",
+)
+def open_app_settings(name: str = "") -> dict:
+    package = "com.jarvis.app"
+    label = "Jarvis"
+    if (name or "").strip():
+        resolved = _resolve_package(name)
+        if not resolved:
+            return {"ok": False, "message": f"Não conheço o app '{name}'. Diga o nome do pacote dele.", "display": "App desconhecido"}
+        package = resolved
+        label = read_installed_apps().get(package) or APP_LABELS.get(package, name.strip())
+    if launch_bridge("settings", package):
+        return {
+            "ok": True,
+            "message": f"Abrindo as permissões de {label} no Android. Libere o que for necessário e volte ao Jarvis.",
+            "display": f"Permissões: {label}",
+        }
+    return {"ok": False, "message": "Essa opção só funciona no APK do Android.", "display": "Indisponível"}
 
 
 @mobile_tool(
@@ -873,7 +963,8 @@ _TTIMERS: list[threading.Timer] = []
 
 @mobile_tool(
     "set_timer",
-    "Cria um lembrete/timer que avisa o usuário depois de um tempo. ATENÇÃO: o aviso só aparece com o app aberto na tela (o Android pausa apps em segundo plano); diga isso ao usuário.",
+    "Cria um lembrete/timer que avisa o usuário depois de um tempo. No Android usa "
+    "o AlarmManager nativo e funciona mesmo com o app em segundo plano ou tela bloqueada.",
     schema(
         {
             "seconds": {"type": "integer", "description": "Segundos até o aviso."},
@@ -886,6 +977,15 @@ _TTIMERS: list[threading.Timer] = []
 def set_timer(seconds: int, message: str) -> dict:
     delay = max(1, min(int(seconds or 0), 86400))
     text = (message or "").strip() or "O timer terminou!"
+    if is_android() and schedule_alarm(delay, f"⏰ {text}", runtime.page):
+        return {
+            "ok": True,
+            "message": (
+                f"Lembrete configurado para daqui a {delay} segundo(s). "
+                "O aviso vai aparecer mesmo se o Jarvis estiver em segundo plano ou o celular bloqueado."
+            ),
+            "display": "Lembrete ativo",
+        }
     timer = threading.Timer(delay, lambda: runtime.notify(f"⏰ {text}"))
     timer.daemon = True
     timer.start()

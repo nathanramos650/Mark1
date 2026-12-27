@@ -11,6 +11,41 @@ entry["fallback_model"] = self.fallback_dropdown.value or ""
 Isso grava o "modelo alternativo" escolhido no dropdown. A partir daqui foi retomada a
 verificação e a preparação do push.
 
+## Concluído nesta retomada — abrir apps + segundo plano no Android
+
+Foi implementada a ponte nativa Android (`jarvis://bridge`) via template customizado de
+build (`android_template/`), sem depender de Play Store, MethodChannel nem `QUERY_ALL_PACKAGES`.
+
+Arquivos novos:
+- `jarvis_mobile/android_bridge.py` — monta URLs `jarvis://bridge?action=...` e lê
+  `installed_apps.json` gravado pela ponte nativa.
+- `android_template/` — template do Flet (cookiecutter) com:
+  - `AndroidManifest.xml`: adiciona `<queries>` MAIN/LAUNCHER, `FOREGROUND_SERVICE`,
+    `POST_NOTIFICATIONS`, e a activity `JarvisBridgeActivity` + serviço `JarvisForegroundService`.
+  - `JarvisBridgeActivity.kt`: `action=open` (getLaunchIntentForPackage), `action=scan`
+    (grava installed_apps.json), `action=settings` (tela de permissões),
+    `start_service`/`stop_service`.
+  - `JarvisForegroundService.kt`: serviço em primeiro plano com notificação persistente
+    (mantém o Jarvis vivo quando sai da tela).
+  - `MainActivity.kt` (inalterado).
+
+Mudanças no código existente:
+- `jarvis_mobile/tools.py`:
+  - `open_app()` agora resolve o pacote pelo catálogo fixo, apps escaneados ou pacote direto,
+    e tenta abrir pela ponte nativa primeiro (funciona com câmera de qualquer fabricante e
+    apps fora do catálogo fixo), depois link direto (_APP_LINKS), depois `market://launch`
+    e por fim `intent:#Intent`.
+  - `list_installed_apps()` lista apps escaneados (após "Scanear apps") ou o catálogo fixo.
+- `jarvis_mobile/app.py`:
+  - `_build_allowed_apps()` tem botão "Scanear apps" e lista apps escaneados + catálogo fixo
+    para o usuário marcar na whitelist.
+  - `build()` inicia `start_foreground_service()` ao abrir o app (segundo plano).
+  - `_scan_apps()` chama a ponte nativa `action=scan`.
+
+Testes: 152 testes OK (`python -m unittest discover -s tests -t .`).
+
+## Onde parou (atualizado)
+
 ## O que já estava pronto antes da pausa (e foi verificado nesta retomada)
 
 - `_FALLBACK_SUGGESTIONS` e `_friendly_error()` no topo de `jarvis_mobile/app.py`.
@@ -48,105 +83,44 @@ verificação e a preparação do push.
   modelo/provedor ajuda; criar uma chave gratuita no Gemini/Groq é a alternativa mais
   estável.
 
-## Pendente — ÚLTIMA COISA A RETOMAR (abrir apps no Android)
+## Concluído depois da retomada
 
-Relato do usuário após instalar a v1.0.4: "eu peço pra abrir app e não funciona; pedi pra
-abrir alguns e precisa de permissão, não dá certo". Exemplo concreto: **pediu para abrir a
-câmera, com permissão de câmera já concedida, e não abriu**. Ficou para outro dia; **não
-alterar código agora, só anotar**. Diagnóstico já feito para não repetir pesquisa:
+- O botão 📷 tenta abrir o pacote real da câmera detectado pelo escaneamento, usando a ponte
+  nativa `action=open`; se nenhum pacote foi encontrado, mantém o fallback antigo.
+- Foi adicionada em Ajustes a opção "Manter Jarvis em segundo plano". Ela fica salva no
+  `config.json`, inicia ou interrompe o serviço imediatamente ao salvar e respeita a
+  preferência também na próxima abertura do app.
+- Auditoria final corrigiu falhas que impediam o build/funcionamento:
+  - `android_template/` era um template parcial (faltava o bootstrap Flutter e
+    `cookiecutter_extensions.py`); agora é o bootstrap completo do `flet-build-template`
+    0.28.3 com as alterações nativas por cima.
+  - Kotlin: `lines.append` → `lines.add`, imports inúteis removidos, sem dependência de
+    `androidx.appcompat`/`androidx.core`, guardas de API para `minSdkVersion=21`, e
+    `FOREGROUND_SERVICE_DATA_SYNC` no manifest. Compilação validada por
+    `gradlew :app:compileReleaseKotlin` sem erros nem avisos.
+  - `launch_bridge()` agora usa `runtime.page` quando chamado pelas ferramentas — antes
+    `open_app()` nunca chegava à ponte nativa e caía sempre no fallback de links.
+- Catálogo ampliado (TikTok, Uber, 99, iFood, Rappi, Discord, X, LinkedIn, Mercado Livre,
+  Shopee, Amazon, Magalu, Shein, Nubank, Itaú, Bradesco, BB, Caixa, Waze, Twitch, Reddit,
+  Pinterest, Snapchat, Teams, Zoom, Meet) e `open_app` aceita pacote explícito
+  (`com.empresa.app`).
+- Ação `settings` ligada à interface: botão "Permissões no Android" e ícone ⚙️ por app em
+  Ajustes, além da ferramenta `open_app_settings`.
+- Sistema de segundo plano completado no nativo (Kotlin): `JarvisBackground.kt`,
+  `JarvisAlarmReceiver.kt` e `JarvisBootReceiver.kt`. Lembretes usam `AlarmManager`
+  (`setAndAllowWhileIdle`, sem exigir `SCHEDULE_EXACT_ALARM`) e disparam com a tela
+  bloqueada; o serviço é restaurado após boot/atualização. Ajustes pede Notificações e
+  ignora otimização de bateria.
+- Testes: **164 testes OK** (`python -m unittest discover -s tests -t .`), incluindo
+  validação da ponte nativa, pacotes explícitos, alarmes, manifest/template Android e
+  toggle do serviço.
+- APK final regerado em `build\apk\JarvisMobile.apk` (v1.0.4, build 1798412100) e
+  verificado por inspeção do ZIP: classes Kotlin no `classes.dex` e `app.py` atualizado
+  dentro de `assets/flutter_assets/app/app.zip`.
 
-- O APK v1.0.4 tem `targetSdkVersion=35`, permissões de câmera/microfone/localização/storage e
-  `<queries>` **apenas** para `GET_CONTENT */*` (não declara `VIEW https` nem pacotes).
-- `_launch()` já usa `page.launch_url(url, web_window_name="_blank")`, que no Flet 0.28.3
-  (`reducers.dart` + `utils/launch_url.dart`) força `LaunchMode.externalApplication`. O
-  `url_launcher` do Android faz `activity.startActivity(Intent.ACTION_VIEW, uri)` direto (não
-  passa por `canLaunchUrl`), então `<queries>` não bloqueia o `startActivity` em si.
-- `open_app` (em `jarvis_mobile/tools.py`) **só conhece 16 apps** (`_PACKAGES` em
-  `jarvis_mobile/policy.py`) e **só abre se o pacote estiver em `mobile_allowed_apps`**
-  (whitelist em Ajustes > Apps que o Jarvis pode abrir). Apps fora do catálogo respondem
-  "Não conheço o app... Diga o nome do pacote"; apps desmarcados respondem "Você não permitiu
-  o Jarvis abrir ... Marque esse app em Ajustes > Apps permitidos" — esta é a provável origem
-  da mensagem de "precisa de permissão".
-- Abertura direta por pacote: `intent:#Intent;package=...;end` **não funciona** via
-  `startActivity` (só o Chrome interpreta `intent:`). Alternativa universal sem plugin nativo:
-  `market://launch?id=<package>` (Google Play), mas depende do Play Store e, em devices sem
-  Play Services falha. A solução robusta exigiria plugin nativo Android
-  (`PackageManager.getLaunchIntentForPackage`) ou declarar `<queries>` de `VIEW` no build.
-- Caso da câmera (exemplo confirmado): `open_app("câmera")` resolve para `com.android.camera2`,
-  que **não tem entrada em `_APP_LINKS`**, então cai no `intent:#Intent;package=...;end` que
-  falha. Além disso cada fabricante usa um pacote diferente (Samsung `com.sec.android.app.camera`,
-  Xiaomi `com.android.camera`, Pixel `com.google.android.GoogleCamera`, etc.), e o botão 📷 da
-  interface usa `intent:#Intent;action=android.media.action.IMAGE_CAPTURE;end`, também não
-  resolvido por `ACTION_VIEW`. Ter a permissão `CAMERA` concedida **não ajuda a abrir o app**
-  (ela é para captura via plugin, não para lançar a activity).
-- Ideia do usuário para a solução (registrada, **não implementada**): "dar pra ele scannear os
-  apps e conceder permissão". Ou seja, na tela de Ajustes um botão **Scanear apps** que lista
-  os apps realmente instalados no celular (em vez do catálogo fixo de 16) e deixa marcar quais
-  o Jarvis pode abrir, com detecção automática do pacote de câmera do fabricante.
-  - Viabilidade: o Flet 0.28.3 **não expõe** `PackageManager` nem lançamento por pacote (só
-    `page.launch_url` / `can_launch_url`). Para varrer e abrir apps de verdade é preciso um
-    plugin nativo Android (Kotlin/Java + MethodChannel: `queryIntentActivities` /
-    `getLaunchIntentForPackage` + `startActivity`), e declarar `<queries>` (ou
-    `QUERY_ALL_PACKAGES`, sujeito à política da Play Store) no manifest do build.
-  - Sobre "conceder permissão": o app **não pode conceder** permissões do Android em nome do
-    usuário; pode apenas pedir as suportadas pelo Flet (microfone/localização/fotos) e abrir
-    a tela de Permissões do sistema para o usuário liberar. A whitelist de apps é controle
-    interno do Jarvis, não permissão do Android.
-- Ao retomar: pedir ao usuário **quais apps** e a **mensagem exata / `jarvis_mobile.log`**;
-  ampliar o catálogo (TikTok, Uber, iFood, Discord, X, LinkedIn, Mercado Livre, bancos, etc.),
-  aceitar nome de pacote explícito (`com.empresa.app`), revisar se a whitelist está marcada e
-  considerar fallback `market://launch?id=` + `<queries>` no `flet build apk`.
+## Pendente
 
-### Pesquisa feita — melhor forma de implementar (para outra dia, NÃO fazer agora)
-
-Fontes: Android Developers (package visibility / `<queries>` / `getLaunchIntentForPackage`),
-código do `flet_cli` 0.28.3 e do `flet-build-template` v0.28.3, `url_launcher` Android.
-
-1. **Fato importante do Android:** `startActivity` com intent explícito **funciona mesmo sem
-   `<queries>`** ("You can start another app's activity using either an implicit or explicit
-   intent regardless of whether that app is visible to your app"). `<queries>` só é necessário
-   para **listar/consultar** os apps instalados. Não precisa `QUERY_ALL_PACKAGES` (política
-   restritiva da Google Play); basta o `<queries>` mínimo de launcher:
-   ```xml
-   <queries>
-     <intent>
-       <action android:name="android.intent.action.MAIN" />
-       <category android:name="android.intent.category.LAUNCHER" />
-     </intent>
-   </queries>
-   ```
-2. **O Flet 0.28.3 não tem API Python para `PackageManager` nem MethodChannel arbitrário.**
-   O `flet_cli` 0.28.3 aceita `--template <dir>` (cookiecutter) e o template v0.28.3 tem
-   `MainActivity.kt` vazio (`class MainActivity: FlutterActivity()`) e `AndroidManifest.xml`
-   editável. Ou seja, dá para injetar código nativo **via template de build customizado**
-   (cópia local do `flet-build-template` v0.28.3, passada por `--template` no `gerar_apk.bat`
-   e no CI).
-3. **Ponte mais simples e robusta (sem MethodChannel):** Activity própria exportada no app,
-   acionada pelo próprio `page.launch_url(..., web_window_name="_blank")` que já funciona:
-   - `<activity android:name=".JarvisBridgeActivity" android:exported="true">` com
-     `<intent-filter><action ACTION_VIEW/><category DEFAULT/><data android:scheme="jarvis"
-     android:host="bridge"/></intent-filter>`.
-   - `jarvis://bridge?action=open&package=<pkg>` → `getLaunchIntentForPackage(pkg)` (fallback
-     `getLaunchIntentSenderForPackage` no Android 12+) → `startActivity(...)` → `finish()`.
-     Resolve **câmera de qualquer fabricante**, apps fora do catálogo e pacotes explícitos.
-   - `jarvis://bridge?action=scan` → `queryIntentActivities(MAIN/LAUNCHER)` grava
-     `installed_apps.json` em `filesDir` (mesmo UID do processo Python do Flet, sem permissão
-     extra); Python lê esse arquivo para popular "Scanear apps" e a whitelist em Ajustes.
-   - `jarvis://bridge?action=settings&package=<pkg>` → `ACTION_APPLICATION_DETAILS_SETTINGS`
-     (tela de Permissões do Android para o usuário liberar o que o sistema exige).
-   - Vantagem: não depende de Play Store, não depende de `QUERY_ALL_PACKAGES`, não depende de
-     ponte WebSocket/MethodChannel e funciona com o Flet 0.28.3 atual.
-4. **Sobre "conceder permissão":** nenhum app pode conceder permissões de outro/app em nome do
-   usuário. O que dá para fazer: pedir `CAMERA`/`RECORD_AUDIO`/`LOCATION`/`PHOTOS` via
-   `PermissionHandler` (já existe), abrir a tela de Permissões do sistema (`action=settings`
-   acima) e, se necessário, `ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` / otimização de
-   bateria. A whitelist de apps continua sendo controle interno do Jarvis.
-5. **Alternativa mais fraca (só se não quiser template customizado):**
-   `market://launch?id=<pkg>` via `launch_url` usa o Google Play para abrir o app, mas falha
-   sem Play Services / Instant Apps desativado e pode abrir a página da loja em vez do app.
-6. **Plano de implementação futura:** (a) commitar template customizado v0.28.3 com
-   `JarvisBridgeActivity.kt` + `<queries>` launcher; (b) passar `--template` no `gerar_apk.bat`
-   e CI; (c) `jarvis_mobile/android_bridge.py` (só ativo no Android, usa `_launch` + lê
-   `installed_apps.json`); (d) botão "Scanear apps" em Ajustes + whitelist dinâmica;
-   (e) `open_app` usa `jarvis://bridge?action=open&package=...` e câmera detectada pelo
-   pacote real; (f) testes com mocks sem Android.
+- Ao gerar um APK público, limpe a chave Fish Audio antes do build (ela fica embutida no
+  APK via `build_mobile_defaults.py`).
+- Wake word em segundo plano (“Jarvis” com a tela desligada) continua fora de escopo:
+  exigiria um motor nativo de detecção contínua de voz.

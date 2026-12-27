@@ -40,6 +40,7 @@ flet build apk "%STAGE%" ^
   --bundle-id com.jarvis.app ^
   --build-version %VER% ^
   --build-number %BUILD% ^
+  --template "%~dp0android_template" ^
   --permissions camera microphone location photo_library ^
   --android-permissions android.permission.READ_EXTERNAL_STORAGE=True android.permission.WRITE_EXTERNAL_STORAGE=True ^
   --no-rich-output
