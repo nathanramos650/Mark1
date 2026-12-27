@@ -30,7 +30,10 @@ import requests
 from jarvis.tools.base import Tool, execute_tool, schema, tools_for
 
 from . import paths
-from .android_bridge import is_android, launch_bridge, read_installed_apps, schedule_alarm
+from .android_bridge import (
+    is_android, native_open_app, open_app_settings as native_settings,
+    read_installed_apps, schedule_alarm,
+)
 from .policy import _APP_LINKS, _PACKAGES, APP_LABELS, app_allowed
 from .runtime import runtime
 
@@ -851,9 +854,9 @@ def open_app(name: str) -> dict:
             ),
             "display": "App bloqueado",
         }
-    # 1. Ponte nativa: abre pelo pacote real (funciona com câmera de qualquer
-    #    fabricante e apps fora do catálogo fixo).
-    if launch_bridge("open", package):
+    # 1. Ponte nativa: abre pelo componente real salvo no scan (ou pelo pacote),
+    #    funcionando com câmera de qualquer fabricante e apps fora do catálogo.
+    if native_open_app(package, runtime.page):
         return {
             "ok": True,
             "message": f"Abrindo {display_name}...",
@@ -896,7 +899,7 @@ def open_app_settings(name: str = "") -> dict:
             return {"ok": False, "message": f"Não conheço o app '{name}'. Diga o nome do pacote dele.", "display": "App desconhecido"}
         package = resolved
         label = read_installed_apps().get(package) or APP_LABELS.get(package, name.strip())
-    if launch_bridge("settings", package):
+    if native_settings(package, runtime.page):
         return {
             "ok": True,
             "message": f"Abrindo as permissões de {label} no Android. Libere o que for necessário e volte ao Jarvis.",

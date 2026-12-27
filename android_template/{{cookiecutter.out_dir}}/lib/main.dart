@@ -13,6 +13,7 @@ import 'package:url_strategy/url_strategy.dart';
 import 'package:window_manager/window_manager.dart';
 
 import "python.dart";
+import "jarvis_native.dart";
 
 /*
 {% set show_boot_screen = get_pyproject("tool.flet." ~ cookiecutter.options.config_platform ~ ".app.boot_screen.show")
@@ -47,6 +48,7 @@ final showAppStartupScreen = bool.tryParse("{{ show_startup_screen }}".toLowerCa
 const appStartupScreenMessage = '{{ startup_screen_message | default("Getting things ready…", true) }}';
 
 List<CreateControlFactory> createControlFactories = [
+  createJarvisNativeControl,
 {% for dep in cookiecutter.flutter.dependencies %}
 {{ dep }}.createControl,
 {% endfor %}

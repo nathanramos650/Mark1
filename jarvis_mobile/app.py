@@ -22,7 +22,8 @@ from jarvis.core.sessions import load_sessions, new_session, save_sessions, titl
 
 from . import paths
 from .android_bridge import (
-    find_camera_package, launch_bridge, open_app_settings, read_installed_apps,
+    find_camera_package, launch_bridge, native_open_app, open_app_settings,
+    read_installed_apps, scan_installed_apps, set_native_control,
     start_foreground_service, stop_foreground_service,
 )
 from .nucleo import create_nucleo
@@ -35,6 +36,13 @@ from .voice import synthesize, transcribe, transcription_supported
 Icons = ft.Icons
 Colors = ft.Colors
 logger = logging.getLogger(__name__)
+
+
+class _JarvisNative(ft.Control):
+    """Controle invisível que expõe o MethodChannel nativo ao Flet (Android)."""
+
+    def _get_control_name(self) -> str:
+        return "JarvisNative"
 
 # Modelos para tentar automaticamente quando o principal devolve HTTP 429.
 _FALLBACK_SUGGESTIONS = (
@@ -139,6 +147,8 @@ class JarvisApp:
         self.permissions: ft.PermissionHandler | None = None
         self.picker = ft.FilePicker(on_result=self._on_pick)
         self.page.overlay.append(self.picker)
+        self.native = _JarvisNative()
+        self.page.overlay.append(self.native)
 
     def _wire_runtime(self) -> None:
         runtime.page = self.page
@@ -600,19 +610,26 @@ class JarvisApp:
     def speak(self, text: str) -> bool:
         path = synthesize(text, self.config)
         if path is None:
+            logger.warning("Speak: synthesize retornou None (sem áudio gerado)")
             return False
 
         if self.audio is None:
             self.audio = ft.Audio(autoplay=False, volume=1.0)
             runtime.audio = self.audio
 
+        # No Android, o audioplayers precisa do prefixo file:// para arquivos locais.
+        src = str(path)
+        if is_android() and not src.startswith(("http://", "https://", "file://")):
+            src = f"file://{src}"
+
         async def play() -> None:
             try:
                 if self.audio not in self.page.overlay:
                     self._attach(self.audio)
-                self.audio.src = str(path)
+                self.audio.src = src
                 await self._update()
                 self.audio.play()
+                logger.info(f"Speak: reproduzindo áudio {src}")
             except Exception:
                 logger.warning("Falha ao tocar a resposta", exc_info=True)
         try:
@@ -730,37 +747,21 @@ class JarvisApp:
     # ------------------------------------------------------------------
     # Configurações
     # ------------------------------------------------------------------
-    def _build_allowed_apps(self) -> ft.ExpansionTile:
-        """Seleção de quais apps o assistente tem permissão para abrir.
-
-        Lista os apps escaneados na ponte nativa (installed_apps.json) e, como
-        fallback, o catálogo fixo (known_apps). O usuário marca em Ajustes
-        quais apps o Jarvis pode abrir.
-        """
+    def _allowed_apps_rows(self) -> list[ft.Control]:
+        """Monta as chaves de seleção a partir do scan nativo + catálogo fixo."""
         allowed = getattr(self.config, "mobile_allowed_apps", None)
         tokens = {paths._normalize(item) for item in (allowed or []) if isinstance(item, str)}
-        self.app_switches: dict[str, ft.Switch] = {}
-        self.scan_status = ft.Text("", size=11, color=theme.MUTED)
+        self.app_switches = {}
 
-        rows: list[ft.Control] = [
-            ft.Row(
-                [
-                    self._secondary("Todos", on_click=self._select_all_apps),
-                    self._secondary("Nenhum", on_click=self._select_no_apps),
-                    self._secondary("Scanear apps", Icons.SEARCH, self._scan_apps),
-                ]
-            ),
-            self.scan_status,
-        ]
-
-        # Apps escaneados (ponte nativa) primeiro; depois o catálogo fixo que
-        # ainda não apareceu, para não duplicar.
+        # Apps escaneados (com rótulo e componente reais) primeiro; depois o
+        # catálogo fixo que ainda não apareceu, para não duplicar.
         scanned = read_installed_apps()
         apps_map: dict[str, str] = dict(scanned)
         for package, label in known_apps():
             if package not in apps_map:
                 apps_map[package] = label
 
+        rows: list[ft.Control] = []
         for package, label in sorted(apps_map.items(), key=lambda item: item[1].lower()):
             checked = (
                 allowed is None
@@ -768,7 +769,8 @@ class JarvisApp:
                 or paths._normalize(label) in tokens
             )
             switch = ft.Switch(
-                label=label, value=checked,
+                label=f"{label} ({package})" if package in scanned else label,
+                value=checked,
                 active_color=theme.ACCENT, active_track_color=theme.SURFACE_2,
             )
             self.app_switches[package] = switch
@@ -786,6 +788,19 @@ class JarvisApp:
                     spacing=0,
                 )
             )
+        return rows
+
+    def _refresh_allowed_apps(self) -> None:
+        """Redesenha a lista de apps sem sair da tela de Ajustes."""
+        if getattr(self, "apps_list", None) is None:
+            return
+        self.apps_list.controls = self._allowed_apps_rows()
+        self.page.run_task(self._update)
+
+    def _build_allowed_apps(self) -> ft.ExpansionTile:
+        """Seleção de quais apps instalados o assistente tem permissão para abrir."""
+        self.scan_status = ft.Text("", size=11, color=theme.MUTED)
+        self.apps_list = ft.Column(self._allowed_apps_rows(), spacing=2)
 
         return ft.ExpansionTile(
             title=ft.Text(
@@ -793,10 +808,26 @@ class JarvisApp:
                 weight=ft.FontWeight.W_600, color=theme.CYAN,
             ),
             subtitle=ft.Text(
-                "Use 'Scanear apps' para listar os apps instalados no celular e "
-                "marque os que o assistente pode abrir.", size=11, color=theme.DIM,
+                "Toque em 'Scanear apps' para listar os apps instalados no celular "
+                "com o caminho de abertura, marque os liberados e toque em Salvar.",
+                size=11, color=theme.DIM,
             ),
-            controls=[ft.Column(rows, spacing=2)],
+            controls=[
+                ft.Column(
+                    [
+                        ft.Row(
+                            [
+                                self._secondary("Todos", on_click=self._select_all_apps),
+                                self._secondary("Nenhum", on_click=self._select_no_apps),
+                                self._secondary("Scanear apps", Icons.SEARCH, self._scan_apps),
+                            ]
+                        ),
+                        self.scan_status,
+                        self.apps_list,
+                    ],
+                    spacing=4,
+                )
+            ],
             tile_padding=ft.padding.symmetric(horizontal=8, vertical=4),
             controls_padding=ft.padding.symmetric(horizontal=8),
         )
@@ -805,7 +836,7 @@ class JarvisApp:
         self, package: str = "com.jarvis.app", event: ft.ControlEvent | None = None
     ) -> None:
         """Abre a tela de Permissões do Android para o pacote informado."""
-        ok = open_app_settings(package, page=self.page)
+        ok = await asyncio.to_thread(open_app_settings, package, self.page)
         self.scan_status.value = (
             "Abrindo Permissões no Android..."
             if ok else "A ponte nativa só funciona no APK do Android."
@@ -813,18 +844,23 @@ class JarvisApp:
         await self._update()
 
     async def _scan_apps(self, event: ft.ControlEvent | None = None) -> None:
-        """Pede à ponte nativa para escanear apps instalados no celular."""
+        """Escaneia os apps instalados pelo canal nativo e atualiza a lista na hora."""
         self.scan_status.value = "Escaneando apps instalados..."
         await self._update()
         try:
-            ok = launch_bridge("scan", page=self.page)
-            if not ok:
+            apps = await asyncio.to_thread(scan_installed_apps, self.page)
+            found = read_installed_apps() or {item["package"]: item["label"] for item in (apps or [])}
+            if apps or found:
+                self._refresh_allowed_apps()
                 self.scan_status.value = (
-                    "A ponte nativa só funciona no APK do Android. "
-                    "No PC não é possível escanear."
+                    f"{len(found)} app(s) encontrado(s) no celular. "
+                    "Marque os que o Jarvis pode abrir e toque em Salvar."
                 )
             else:
-                self.scan_status.value = "Solicitação de envio feita. Abra de novo Ajustes para ver a lista atualizada."
+                self.scan_status.value = (
+                    "Não foi possível escanear. Use o APK do Android e verifique "
+                    "a conexão com a ponte nativa."
+                )
         except Exception as exc:
             logger.warning("Falha ao escanear apps", exc_info=True)
             self.scan_status.value = f"Falha ao escanear: {exc}"
@@ -1240,6 +1276,8 @@ class JarvisApp:
                 expand=True,
             )
         )
+        # Agora o controle nativo tem id atribuído: registra a ponte síncrona.
+        set_native_control(self.native)
         self.nucleo.start()
         self.page.run_task(self._check_updates_startup)
         # Mantém o Jarvis vivo em segundo plano quando o usuário abre outro app
