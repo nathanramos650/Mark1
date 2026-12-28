@@ -23,8 +23,8 @@ from jarvis.core.sessions import load_sessions, new_session, save_sessions, titl
 from . import paths
 from .android_bridge import (
     find_camera_package, launch_bridge, native_open_app, open_app_settings,
-    read_installed_apps, scan_installed_apps, set_native_control,
-    start_foreground_service, stop_foreground_service,
+    read_installed_apps, scan_installed_apps, start_foreground_service,
+    stop_foreground_service,
 )
 from .nucleo import create_nucleo
 from .policy import known_apps
@@ -36,13 +36,6 @@ from .voice import synthesize, transcribe, transcription_supported
 Icons = ft.Icons
 Colors = ft.Colors
 logger = logging.getLogger(__name__)
-
-
-class _JarvisNative(ft.Control):
-    """Controle invisível que expõe o MethodChannel nativo ao Flet (Android)."""
-
-    def _get_control_name(self) -> str:
-        return "JarvisNative"
 
 # Modelos para tentar automaticamente quando o principal devolve HTTP 429.
 _FALLBACK_SUGGESTIONS = (
@@ -147,8 +140,9 @@ class JarvisApp:
         self.permissions: ft.PermissionHandler | None = None
         self.picker = ft.FilePicker(on_result=self._on_pick)
         self.page.overlay.append(self.picker)
-        self.native = _JarvisNative()
-        self.page.overlay.append(self.native)
+        # Controle nativo MethodChannel desativado por enquanto (causava tela
+        # vermelha em alguns aparelhos). O scan/abertura usa a URL bridge
+        # jarvis://bridge, que já funciona no APK.
 
     def _wire_runtime(self) -> None:
         runtime.page = self.page
@@ -613,20 +607,20 @@ class JarvisApp:
             logger.warning("Speak: synthesize retornou None (sem áudio gerado)")
             return False
 
-        if self.audio is None:
-            self.audio = ft.Audio(autoplay=False, volume=1.0)
-            runtime.audio = self.audio
-
         # No Android, o audioplayers precisa do prefixo file:// para arquivos locais.
+        # Caminho absoluto do Android usa 3 barras: file:///data/...
         src = str(path)
         if is_android() and not src.startswith(("http://", "https://", "file://")):
             src = f"file://{src}"
+
+        # Recria o áudio sempre para evitar estado travado do audioplayers.
+        self.audio = ft.Audio(src=src, autoplay=True, volume=1.0)
+        runtime.audio = self.audio
 
         async def play() -> None:
             try:
                 if self.audio not in self.page.overlay:
                     self._attach(self.audio)
-                self.audio.src = src
                 await self._update()
                 self.audio.play()
                 logger.info(f"Speak: reproduzindo áudio {src}")
@@ -1276,8 +1270,6 @@ class JarvisApp:
                 expand=True,
             )
         )
-        # Agora o controle nativo tem id atribuído: registra a ponte síncrona.
-        set_native_control(self.native)
         self.nucleo.start()
         self.page.run_task(self._check_updates_startup)
         # Mantém o Jarvis vivo em segundo plano quando o usuário abre outro app

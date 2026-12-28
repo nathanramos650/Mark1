@@ -121,12 +121,18 @@ def launch_bridge(
             return False
     if page is None or getattr(page, "launch_url", None) is None:
         return False
-    try:
-        page.launch_url(bridge_url(action, package, params), web_window_name="_blank")
-        return True
-    except Exception:
-        logger.debug("Falha ao chamar ponte nativa %s", action, exc_info=True)
-        return False
+    url = bridge_url(action, package, params)
+    # Tenta primeiro com _blank (abre fora do app), depois sem (fallback do Flet).
+    for web_window_name in ("_blank", None):
+        try:
+            args = {"url": url}
+            if web_window_name:
+                args["web_window_name"] = web_window_name
+            page.launch_url(**args)
+            return True
+        except Exception:
+            logger.debug("Falha ao chamar ponte nativa %s (%s)", action, web_window_name, exc_info=True)
+    return False
 
 
 def _data_dir() -> Path | None:
@@ -191,12 +197,16 @@ def read_app_component(package: str) -> str:
 
 
 def scan_installed_apps(page: Any = None) -> list[dict[str, str]] | None:
-    """Escaneia apps instalados pelo MethodChannel nativo e salva o catálogo.
+    """Escaneia apps instalados via ponte nativa (jarvis://bridge?action=scan).
 
-    Devolve a lista de apps quando o canal nativo responde; devolve None quando
-    o fallback por URL foi usado (resultado assíncrono via arquivo).
+    A JarvisBridgeActivity grava o installed_apps.json de forma assíncrona, então
+    aguarda até 5 segundos tentando ler o arquivo após disparar o scan.
+    Devolve None quando não foi possível completar.
     """
-    response = invoke_native("scan", wait_timeout=15.0)
+    import time as _time
+
+    # Tenta o canal nativo síncrono primeiro (se houver controle registrado).
+    response = invoke_native("scan", wait_timeout=5.0)
     if response and response.get("ok"):
         apps = [
             {
@@ -210,7 +220,35 @@ def scan_installed_apps(page: Any = None) -> list[dict[str, str]] | None:
         ]
         _save_scanned_apps(apps)
         return apps
-    launch_bridge("scan", page=page)
+
+    # Fallback: dispara via URL bridge e espera o arquivo ser gravado.
+    if not launch_bridge("scan", page=page):
+        return None
+
+    path = installed_apps_path()
+    if path is None:
+        return None
+    deadline = _time.monotonic() + 8.0
+    while _time.monotonic() < deadline:
+        if path and path.exists():
+            break
+        _time.sleep(0.5)
+
+    if path and path.exists():
+        # Lê o arquivo gravado e normaliza para lista.
+        apps_map = read_installed_apps()
+        if apps_map:
+            apps = [
+                {
+                    "package": pkg,
+                    "label": label,
+                    "activity": "",
+                    "component": read_app_component(pkg) or "",
+                }
+                for pkg, label in apps_map.items()
+            ]
+            _save_scanned_apps(apps)
+            return apps
     return None
 
 
@@ -232,46 +270,30 @@ def _save_scanned_apps(apps: list[dict[str, str]]) -> None:
 
 
 def native_open_app(package: str, page: Any = None) -> bool:
-    """Abre o app pelo componente salvo no scan (fallback para URL bridge)."""
-    args = {"package": package}
-    component = read_app_component(package)
-    if component:
-        args["component"] = component
-    response = invoke_native("open", args)
-    if response and response.get("ok"):
-        return True
+    """Abre o app pela ponte nativa (componente salvo no scan ou pacote direto)."""
     return launch_bridge("open", package, page=page)
 
 
 def native_open_settings(package: str = "com.jarvis.app", page: Any = None) -> bool:
-    response = invoke_native("settings", {"package": package})
-    if response and response.get("ok"):
-        return True
     return launch_bridge("settings", package=package, page=page)
 
 
 def start_foreground_service(page: Any = None) -> bool:
     """Mantém o Jarvis vivo em segundo plano (serviço em primeiro plano)."""
-    response = invoke_native("start_service")
-    if response and response.get("ok"):
-        return True
     return launch_bridge("start_service", page=page)
 
 
 def stop_foreground_service(page: Any = None) -> bool:
-    response = invoke_native("stop_service")
-    if response and response.get("ok"):
-        return True
     return launch_bridge("stop_service", page=page)
 
 
 def schedule_alarm(seconds: int, message: str, page: Any = None) -> bool:
     """Agenda um lembrete nativo que dispara mesmo em segundo plano."""
-    args = {"seconds": str(max(1, min(int(seconds), 86400))), "message": message[:300]}
-    response = invoke_native("alarm", args)
-    if response and response.get("ok"):
-        return True
-    return launch_bridge("alarm", page=page, params=args)
+    return launch_bridge(
+        "alarm",
+        page=page,
+        params={"seconds": max(1, min(int(seconds), 86400)), "message": message[:300]},
+    )
 
 
 def open_app_settings(package: str = "com.jarvis.app", page: Any = None) -> bool:
