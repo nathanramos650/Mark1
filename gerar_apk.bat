@@ -10,6 +10,13 @@ if not defined JAVA_HOME if exist "%USERPROFILE%\java\17.0.13+11" set "JAVA_HOME
 if not defined ANDROID_HOME if exist "%USERPROFILE%\Android\sdk" set "ANDROID_HOME=%USERPROFILE%\Android\sdk"
 if not defined ANDROID_SDK_ROOT if defined ANDROID_HOME set "ANDROID_SDK_ROOT=%ANDROID_HOME%"
 
+set "PUBLIC_ARG="
+set "APK_NAME=JarvisMobile.apk"
+if /i "%~1"=="--public" (
+  set "PUBLIC_ARG=--public"
+  set "APK_NAME=JarvisMobile-public.apk"
+)
+
 echo Preparando projeto mobile (sem dependencias de desktop)...
 set "STAGE=%~dp0build\mobile_app"
 if exist "%STAGE%" rmdir /s /q "%STAGE%"
@@ -22,7 +29,7 @@ copy /y "%~dp0jarvis_logo.png" "%STAGE%\assets\icon_android.png" >nul
 copy /y "%~dp0mobile_main.py" "%STAGE%\mobile_main.py" >nul
 robocopy "%~dp0jarvis" "%STAGE%\jarvis" /E /XD __pycache__ /XF *.pyc >nul
 robocopy "%~dp0jarvis_mobile" "%STAGE%\jarvis_mobile" /E /XD __pycache__ /XF *.pyc >nul
-python "%~dp0build_mobile_defaults.py" "%STAGE%\jarvis_mobile\defaults.py"
+python "%~dp0build_mobile_defaults.py" "%STAGE%\jarvis_mobile\defaults.py" %PUBLIC_ARG%
 
 (
   echo flet==0.28.3
@@ -50,8 +57,8 @@ set "APK="
 for %%f in ("%STAGE%\build\apk\*.apk") do set "APK=%%f"
 if defined APK (
   if not exist "%~dp0build\apk" mkdir "%~dp0build\apk"
-  copy /y "%APK%" "%~dp0build\apk\JarvisMobile.apk" >nul
-  echo Pronto: build\apk\JarvisMobile.apk
+  copy /y "%APK%" "%~dp0build\apk\%APK_NAME%" >nul
+  echo Pronto: build\apk\%APK_NAME%
 ) else (
   echo Nao foi possivel gerar o APK. Veja GUIA_CELULAR.md.
 )

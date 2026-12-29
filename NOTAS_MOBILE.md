@@ -118,9 +118,16 @@ Testes: 152 testes OK (`python -m unittest discover -s tests -t .`).
   verificado por inspeção do ZIP: classes Kotlin no `classes.dex` e `app.py` atualizado
   dentro de `assets/flutter_assets/app/app.zip`.
 
-## Pendente
+## Pendente resolvido — APK público sem chave Fish Audio
 
-- Ao gerar um APK público, limpe a chave Fish Audio antes do build (ela fica embutida no
-  APK via `build_mobile_defaults.py`).
+- `gerar_apk.bat --public` (ou `JARVIS_PUBLIC_APK=1`) faz `build_mobile_defaults.py` gerar
+  `FISH_AUDIO_API_KEY = ""` sem ler o `config.json` do desktop, e salva o resultado em
+  `build\apk\JarvisMobile-public.apk` sem sobrescrever o APK privado `JarvisMobile.apk`.
+- O build do GitHub (`atualizacoes.yml`) já não injeta a chave do desktop; usa o
+  `jarvis_mobile/defaults.py` do repositório, com a chave vazia.
+- Testes de regressão em `tests/test_mobile_build.py` cobrem os modos privado e público.
+
+## Fora de escopo
+
 - Wake word em segundo plano (“Jarvis” com a tela desligada) continua fora de escopo:
   exigiria um motor nativo de detecção contínua de voz.

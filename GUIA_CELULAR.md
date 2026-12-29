@@ -100,8 +100,9 @@ Abra **Ajustes** no app e informe:
 - **Testar conexão**: confirma a chave antes de usar o chat.
 - **Fish Audio API key**: o `gerar_apk.bat` já injeta no APK a chave salva no desktop,
   então o campo vem preenchido. Atenção: isso significa que a chave fica dentro do APK —
-  qualquer pessoa com o arquivo consegue lê-la. Se for compartilhar o APK, limpe o campo
-  antes de gerar. Sem chave, o app usa um TTS público.
+  qualquer pessoa com o arquivo consegue lê-la. Para compartilhar, gere um APK público com
+  `gerar_apk.bat --public` (salvo em `build\apk\JarvisMobile-public.apk`, sem a chave; o APK
+  privado `JarvisMobile.apk` permanece intacto). Sem chave, o app usa um TTS público.
 - **Arquivos**: copiar, ver informações, data/hora e dados do aparelho também funcionam.
 - **Falar respostas**: liga a voz nas respostas.
 - **Voz por microfone**: a transcrição usa o provedor ativo quando compatível e,
